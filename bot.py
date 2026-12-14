@@ -23,6 +23,8 @@ from telegram.ext import (
 )
 import yt_dlp
 
+from wa_tools import g, handle_wa_pending_text, register_wa_tools
+
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 PORT = int(os.environ.get("PORT", "8080"))
 WHATSAPP_BRIDGE_URL = os.environ.get("WHATSAPP_BRIDGE_URL", "").strip().rstrip("/")
@@ -31,12 +33,6 @@ START_BANNER_URL = os.environ.get("START_BANNER_URL", "").strip()
 MAX_VIDEO_BYTES = 60 * 1024 * 1024
 BOT_API_DOWNLOAD_LIMIT = 20 * 1024 * 1024
 START_TIME = time.time()
-
-GOTHIC_MAP = str.maketrans(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
-    "𝔄𝔅ℭ𝔇𝔈𝔉𝔊ℌℑ𝔍𝔎𝔏𝔐𝔑𝔒𝔓𝔔ℜ𝔖𝔗𝔘𝔙𝔚𝔛𝔜ℨ"
-    "𝔞𝔟𝔠𝔡𝔢𝔣𝔤𝔥𝔦𝔧𝔨𝔩𝔪𝔫𝔬𝔭𝔮𝔯𝔰𝔱𝔲𝔳𝔴𝔵𝔶𝔷",
-)
 
 QUALITY_PRESETS = {
     "480p": ("854", "480", "1100k"),
@@ -47,12 +43,8 @@ QUALITY_PRESETS = {
 URL_PATTERN = re.compile(r"https?://[^\s<>()]+", re.IGNORECASE)
 
 
-def g(text: str) -> str:
-    return text.translate(GOTHIC_MAP)
-
-
 def footer() -> str:
-    return "brought to u by REGENT_TECH"
+    return f"✦ {g('by')} ℜ𝔈𝔊𝔈𝔑𝔗 ✦"
 
 
 def format_mb(num_bytes: int) -> str:
@@ -102,43 +94,12 @@ def quality_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(g("1080p"), callback_data="q:1080p"),
             ],
             [
-                InlineKeyboardButton(g("2K / 4K / 8K (Coming soon)"), callback_data="q:locked"),
+                InlineKeyboardButton(
+                    g("2K / 4K / 8K (Coming soon)"), callback_data="q:locked"
+                ),
             ],
         ]
     )
-
-
-def parse_whatsapp_target(raw_input: str) -> dict[str, str] | None:
-    text = raw_input.strip()
-    if not text:
-        return None
-
-    jid_match = re.search(r"(\d+(?:-\d+)?@g\.us)", text)
-    if jid_match:
-        return {"mode": "info", "jid": jid_match.group(1)}
-
-    invite_match = re.search(r"(?:https?://)?chat\.whatsapp\.com/([A-Za-z0-9]{10,})", text)
-    if invite_match:
-        return {"mode": "info", "invite_code": invite_match.group(1)}
-
-    return {"mode": "search", "query": text}
-
-
-def call_bridge(endpoint: str, payload: dict) -> tuple[dict | None, str | None]:
-    if not WHATSAPP_BRIDGE_URL:
-        return None, "WHATSAPP_BRIDGE_URL is not set on bot service"
-    try:
-        res = requests.post(
-            f"{WHATSAPP_BRIDGE_URL}{endpoint}",
-            json=payload,
-            timeout=25,
-        )
-        data = res.json() if res.content else {}
-        if res.status_code != 200 or not data.get("ok"):
-            return None, data.get("error") or f"Bridge HTTP {res.status_code}"
-        return data, None
-    except Exception as exc:
-        return None, str(exc)
 
 
 def extract_video_url(text: str) -> str | None:
@@ -202,8 +163,9 @@ def download_video_url(url: str, target_base: str) -> str:
         return downloaded
 
 
-def run_ffmpeg_enhance(input_path: str, output_path: str, width: str, height: str, bitrate: str) -> None:
-    # Fast preset + threads keeps Render CPU usage predictable
+def run_ffmpeg_enhance(
+    input_path: str, output_path: str, width: str, height: str, bitrate: str
+) -> None:
     vf_chain = (
         f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
         f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,"
@@ -241,7 +203,9 @@ def run_ffmpeg_enhance(input_path: str, output_path: str, width: str, height: st
     )
 
 
-async def queue_video_from_url(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str) -> None:
+async def queue_video_from_url(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, url: str
+) -> None:
     status = await update.message.reply_text(
         f"⏳ {g('Fetching video info')}...\n{footer()}"
     )
@@ -287,86 +251,13 @@ async def fetch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await queue_video_from_url(update, context, url)
 
 
-async def run_group_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE, raw_query: str) -> None:
-    parsed = parse_whatsapp_target(raw_query)
-    if not parsed:
-        await update.message.reply_text(
-            f"✦ {g('Send a WhatsApp group name, invite link, or JID')}.\n{footer()}"
-        )
-        return
-
-    status = await update.message.reply_text(
-        f"⏳ {g('Searching WhatsApp group')}...\n{footer()}"
-    )
-
-    if parsed["mode"] == "info":
-        payload = {"user_id": str(update.effective_user.id)}
-        if "jid" in parsed:
-            payload["jid"] = parsed["jid"]
-        if "invite_code" in parsed:
-            payload["invite_code"] = parsed["invite_code"]
-
-        info, err = await asyncio.to_thread(call_bridge, "/group-info", payload)
-        if not info:
-            await status.edit_text(
-                f"✖ {g('Bridge error')}: {g(str(err or 'Could not fetch group info'))}.\n{footer()}"
-            )
-            return
-
-        group_name = str(info.get("name") or info.get("subject") or "Unknown Group")
-        group_jid = str(info.get("jid") or info.get("id") or "Unknown")
-        member_count = info.get("member_count")
-        members_display = str(member_count) if member_count is not None else "Unknown"
-
-        await status.edit_text(
-            f"◈ {g('Group Name')}: {g(group_name)}\n"
-            f"◈ {g('Group JID')}: `{group_jid}`\n"
-            f"◈ {g('Members')}: {g(members_display)}\n"
-            f"{footer()}",
-            parse_mode="Markdown",
-        )
-        return
-
-    data, err = await asyncio.to_thread(
-        call_bridge, "/search-group", {"query": parsed["query"]}
-    )
-    if not data:
-        await status.edit_text(
-            f"✖ {g('Bridge error')}: {g(str(err or 'Group search failed'))}.\n{footer()}"
-        )
-        return
-
-    matches = data.get("matches") or []
-    if not matches:
-        await status.edit_text(
-            f"✖ {g('No matches for')} \"{g(parsed['query'])}\".\n{footer()}"
-        )
-        return
-
-    lines = [f"◈ {g('Group Matches')} ({len(matches)}):"]
-    for item in matches:
-        m_name = g(str(item.get("name") or "Unknown Group"))
-        m_jid = str(item.get("jid") or "Unknown")
-        m_count = item.get("member_count")
-        m_members = g(str(m_count)) if m_count is not None else g("Unknown")
-        row = f"• {m_name}\n  {g('JID')}: `{m_jid}` | {g('Members')}: {m_members}"
-        if item.get("invite_link"):
-            row += f"\n  {g('Link')}: {item['invite_link']}"
-        lines.append(row)
-    lines.append(footer())
-
-    await status.edit_text("\n".join(lines), parse_mode="Markdown")
-
-
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     caption = (
         f"✦ {g('Pixup Studio')} ✦\n"
         f"{g('Send a video file or video link (up to 60 MB) to enhance')}\n\n"
         f"◈ {g('Commands')}\n"
         f"• /fetch <url> — {g('Fetch video link to enhance')}\n"
-        f"• /pair <phone> — {g('Pair WhatsApp (Chrome / Ubuntu)')}\n"
-        f"• /tools <group_name_or_link> — {g('Find WhatsApp group')}\n"
-        f"• /wanum <lid|user|phone> — {g('Lookup WhatsApp account')}\n"
+        f"• /tools — {g('Open WhatsApp tools (wafind, jid, wanum, pair)')}\n"
         f"• /img <prompt> — {g('Anime art search')}\n"
         f"• /help & /status — {g('Menu & system info')}\n\n"
         f"{footer()}"
@@ -392,9 +283,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"✦ {g('Pixup Help Menu')} ✦\n"
         f"• /fetch <url>: {g('Load a video URL for enhancement')}\n"
         f"• {g('Video File or Link')}: {g('Send a video or video URL (max 60 MB)')}\n"
-        f"• /pair <phone>: {g('Pair WhatsApp with an 8-digit code')}\n"
-        f"• /tools <group_name_or_link>: {g('Find WhatsApp group by name, link, or JID')}\n"
-        f"• /wanum <lid|user|phone>: {g('Check a WhatsApp LID, username, or number')}\n"
+        f"• /tools: {g('Open WhatsApp tools (/wafind, /jid, /wanum, /pair)')}\n"
         f"• /img <prompt>: {g('Fetch anime art from Pinterest (with anime fallback)')}\n"
         f"• /status: {g('Check bot status and limits')}\n"
         f"{footer()}"
@@ -417,127 +306,6 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"◈ {g('WhatsApp Bridge')}: {bridge_state}\n"
         f"{footer()}"
     )
-
-
-async def pair_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not context.args:
-        await update.message.reply_text(
-            f"◈ {g('Usage')}: /pair <phone_with_country_code>\n"
-            f"◈ {g('Example')}: /pair 2347012345678\n"
-            f"{footer()}"
-        )
-        return
-
-    phone = re.sub(r"\D", "", context.args[0])
-    user_id = update.effective_user.id
-    status = await update.message.reply_text(
-        f"⏳ {g('Requesting 8-digit pairing code (Chrome / Ubuntu)')}...\n{footer()}"
-    )
-
-    data, err = await asyncio.to_thread(
-        call_bridge, "/pair", {"user_id": user_id, "phone": phone}
-    )
-    if not data:
-        await status.edit_text(
-            f"✖ {g('Bridge connection failed')}: {g(str(err or 'Check WHATSAPP_BRIDGE_URL and bridge service'))}.\n{footer()}"
-        )
-        return
-
-    if data.get("already_connected"):
-        await status.edit_text(
-            f"✔ {g('Your WhatsApp is already paired and connected')}.\n{footer()}"
-        )
-        return
-
-    code = data.get("code", "")
-    await status.edit_text(
-        f"◈ {g('Your Pairing Code')}: `{code}`\n"
-        f"◈ {g('Device')}: {g('Chrome / Ubuntu')}\n\n"
-        f"{g('Open WhatsApp - Linked Devices - Link a Device - Link with phone number instead and enter this code')}.\n"
-        f"{footer()}",
-        parse_mode="Markdown",
-    )
-
-
-async def tools_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    query = " ".join(context.args).strip()
-    if not query:
-        context.user_data["awaiting_group_query"] = True
-        await update.message.reply_text(
-            f"✦ {g('Send me a group name, invite link, or JID to search')}.\n{footer()}"
-        )
-        return
-
-    await run_group_lookup(update, context, query)
-
-
-async def wanum_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    raw_input = " ".join(context.args).strip()
-    if not raw_input:
-        await update.message.reply_text(
-            f"◈ {g('Usage')}: /wanum <lid|username|phone>\n"
-            f"◈ {g('Examples')}:\n"
-            f"• {g('LID')}: `99802842968293` {g('or')} `99802842968293@lid`\n"
-            f"• {g('User')}: `johndoe` {g('or')} `@johndoe`\n"
-            f"• {g('Phone')}: `2347012345678`\n"
-            f"{footer()}",
-            parse_mode="Markdown",
-        )
-        return
-
-    status = await update.message.reply_text(
-        f"⏳ {g('Checking WhatsApp lookup')}...\n{footer()}"
-    )
-
-    data, err = await asyncio.to_thread(
-        call_bridge,
-        "/check-number",
-        {"user_id": str(update.effective_user.id), "query": raw_input},
-    )
-    if not data:
-        await status.edit_text(
-            f"✖ {g('Bridge error')}: {g(str(err or 'Ensure WhatsApp is connected'))}.\n{footer()}"
-        )
-        return
-
-    if data.get("not_in_map"):
-        clean_id = re.sub(r"@lid$", "", raw_input, flags=re.IGNORECASE).strip()
-        if data.get("kind") == "lid":
-            await status.edit_text(
-                f"✖ {g('LID')} `{clean_id}` {g('is not in the map yet')}.\n\n"
-                f"{g('The bot learns LIDs automatically when it sees messages or group members')}.\n"
-                f"{footer()}",
-                parse_mode="Markdown",
-            )
-            return
-
-        await status.edit_text(
-            f"✖ {g('User')} `{raw_input}` {g('is not in the map yet')}.\n"
-            f"{g('The bot learns users automatically when it sees messages or contacts')}.\n"
-            f"{footer()}",
-            parse_mode="Markdown",
-        )
-        return
-
-    if not data.get("exists") and not data.get("found"):
-        await status.edit_text(
-            f"✖ {g('Not found on WhatsApp')}: `{raw_input}`\n{footer()}",
-            parse_mode="Markdown",
-        )
-        return
-
-    lines = [f"✦ {g('WhatsApp Lookup Result')}"]
-    if data.get("phone"):
-        lines.append(f"◈ {g('Phone')}: `{data['phone']}`")
-    if data.get("lid"):
-        lines.append(f"◈ {g('LID')}: `{data['lid']}`")
-    if data.get("jid"):
-        lines.append(f"◈ {g('JID')}: `{data['jid']}`")
-    if data.get("status"):
-        lines.append(f"◈ {g('About')}: {g(str(data['status']))}")
-    lines.append(footer())
-
-    await status.edit_text("\n".join(lines), parse_mode="Markdown")
 
 
 def fetch_pinterest_anime_image(prompt: str) -> str | None:
@@ -664,8 +432,7 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not msg or not msg.text:
         return
 
-    if context.user_data.pop("awaiting_group_query", False):
-        await run_group_lookup(update, context, msg.text.strip())
+    if await handle_wa_pending_text(update, context):
         return
 
     url = extract_video_url(msg.text)
@@ -753,10 +520,10 @@ def main() -> None:
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(CommandHandler("fetch", fetch_cmd))
-    app.add_handler(CommandHandler("pair", pair_cmd))
-    app.add_handler(CommandHandler("tools", tools_cmd))
-    app.add_handler(CommandHandler("wanum", wanum_cmd))
     app.add_handler(CommandHandler("img", img_cmd))
+
+    register_wa_tools(app)
+
     app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, handle_video))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_message))
     app.add_handler(CallbackQueryHandler(quality_callback, pattern=r"^q:"))
