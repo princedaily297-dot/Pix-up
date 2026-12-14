@@ -456,7 +456,7 @@ async def wanum_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if data.get("kind") == "lid":
             await status.edit_text(
                 f"✖ {g('LID')} `{clean_id}` {g('is not in the map yet')}.\n\n"
-                f"{g('The bot learns LIDs automatically when it sees messages or group members — try again after more activity, or check the LID is correct')}.\n"
+                f"{g('The bot learns LIDs automatically when it sees messages or group members')}.\n"
                 f"{footer()}",
                 parse_mode="Markdown",
             )
@@ -593,4 +593,154 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if file_size > BOT_API_DOWNLOAD_LIMIT:
         await msg.reply_text(
             f"◈ {g('Video Within 60 MB Cap')} ({format_mb(file_size)})\n"
-            f"{g('Standard Telegram Bot API blocks direct file downloads above 20 MB unless a Loca
+            f"{g('Standard Bot API caps direct downloads at 20 MB without a Local Bot API server')}.\n"
+            f"{footer()}"
+        )
+        return
+
+    context.user_data["pending_video"] = {
+        "source": "telegram",
+        "file_id": media.file_id,
+        "size": file_size,
+    }
+    await msg.reply_text(
+        f"✔ {g('Video Ready')} ({format_mb(file_size)})\n"
+        f"{g('Choose output quality')}:\n{footer()}",
+        reply_markup=quality_keyboard(),
+    )
+
+
+async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    if not msg or not msg.text:
+        return
+
+    if context.user_data.pop("awaiting_group_query", False):
+        await run_group_lookup(update, context, msg.text.strip())
+        return
+
+    url = extract_video_url(msg.text)
+    if not url:
+        return
+
+    status = await msg.reply_text(
+        f"⏳ {g('Checking video link')}...\n{footer()}"
+    )
+    meta = await asyncio.to_thread(probe_video_url, url)
+
+    if not meta:
+        await status.edit_text(
+            f"✖ {g('Could not read a playable video from that link')}.\n{footer()}"
+        )
+        return
+
+    est_size = meta.get("size", 0)
+    if est_size and est_size > MAX_VIDEO_BYTES:
+        await status.edit_text(
+            f"✖ {g('Link Video Too Large')} ({format_mb(est_size)})\n"
+            f"{g('Max video size is 60 MB')}.\n{footer()}"
+        )
+        return
+
+    context.user_data["pending_video"] = {
+        "source": "url",
+        "url": url,
+        "title": meta.get("title", "Video Link"),
+        "size": est_size,
+    }
+
+    size_line = f"◈ {g('Estimated Size')}: {format_mb(est_size)}\n" if est_size else ""
+    await status.edit_text(
+        f"✔ {g('Link Detected')}: {g(meta.get('title', 'Video Link'))}\n"
+        f"{size_line}"
+        f"{g('Choose output quality')}:\n{footer()}",
+        reply_markup=quality_keyboard(),
+    )
+
+
+async def quality_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+
+    data = query.data or ""
+    if data == "q:locked":
+        await query.message.reply_text(
+            f"◈ {g('2K / 4K / 8K Tiers')}: {g('Coming soon')}.\n{footer()}"
+        )
+        return
+
+    preset_key = data.split(":", 1)[1]
+    if preset_key not in QUALITY_PRESETS:
+        return
+
+    queued = context.user_data.get("pending_video")
+    if not queued:
+        await query.message.reply_text(
+            f"✖ {g('No video or video link queued')}. {g('Send a video or link first')}.\n{footer()}"
+        )
+        return
+
+    width, height, bitrate = QUALITY_PRESETS[preset_key]
+    status = await query.message.reply_text(
+        f"⏳ {g('Fetching & enhancing to')} {g(preset_key)}...\n{footer()}"
+    )
+
+    tmp_dir = tempfile.mkdtemp(prefix="pixup_")
+    out_path = os.path.join(tmp_dir, f"out_{preset_key}.mp4")
+
+    try:
+        if queued.get("source") == "telegram":
+            in_path = os.path.join(tmp_dir, "input.mp4")
+            tg_file = await context.bot.get_file(queued["file_id"])
+            await tg_file.download_to_drive(custom_path=in_path)
+        else:
+            dl_base = os.path.join(tmp_dir, "source_video")
+            in_path = await asyncio.to_thread(download_video_url, queued["url"], dl_base)
+
+        await asyncio.to_thread(run_ffmpeg_enhance, in_path, out_path, width, height, bitrate)
+
+        with open(out_path, "rb") as video_stream:
+            await query.message.reply_video(
+                video=video_stream,
+                caption=f"✔ {g('Enhanced')} ({g(preset_key)})\n{footer()}",
+            )
+        await status.delete()
+    except ValueError as err:
+        await status.edit_text(
+            f"✖ {g('Video Exceeded 60 MB Limit')}: {g(str(err))}\n{footer()}"
+        )
+    except subprocess.CalledProcessError:
+        await status.edit_text(
+            f"✖ {g('FFmpeg processing failed')}. {g('Try a shorter clip or lower preset')}.\n{footer()}"
+        )
+    except Exception:
+        await status.edit_text(
+            f"✖ {g('Could not download or enhance video')}. {g('Check link/file size (max 60 MB)')}.\n{footer()}"
+        )
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def main() -> None:
+    if not BOT_TOKEN:
+        raise RuntimeError("Missing BOT_TOKEN environment variable.")
+
+    start_health_server()
+
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("status", status_cmd))
+    app.add_handler(CommandHandler("pair", pair_cmd))
+    app.add_handler(CommandHandler("tools", tools_cmd))
+    app.add_handler(CommandHandler("wanum", wanum_cmd))
+    app.add_handler(CommandHandler("img", img_cmd))
+    app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, handle_video))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_message))
+    app.add_handler(CallbackQueryHandler(quality_callback, pattern=r"^q:"))
+
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()
