@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.parse
 
 from bs4 import BeautifulSoup
@@ -20,12 +21,15 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+import yt_dlp
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 PORT = int(os.environ.get("PORT", "8080"))
 WHATSAPP_BRIDGE_URL = os.environ.get("WHATSAPP_BRIDGE_URL", "").strip().rstrip("/")
+
 MAX_VIDEO_BYTES = 60 * 1024 * 1024  # 60 MB max video size cap
-BOT_API_DOWNLOAD_LIMIT = 20 * 1024 * 1024  # Standard Bot API getFile limit
+BOT_API_DOWNLOAD_LIMIT = 20 * 1024 * 1024  # Standard Telegram Bot API getFile ceiling
+START_TIME = time.time()
 
 GOTHIC_MAP = str.maketrans(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
@@ -39,6 +43,8 @@ QUALITY_PRESETS = {
     "1080p": ("1920", "1080", "4500k"),
 }
 
+URL_PATTERN = re.compile(r"https?://[^\s<>()]+", re.IGNORECASE)
+
 
 def g(text: str) -> str:
     return text.translate(GOTHIC_MAP)
@@ -48,9 +54,13 @@ def footer() -> str:
     return "brought to u by REGENT_TECH"
 
 
+def format_mb(num_bytes: int) -> str:
+    return f"{num_bytes / (1024 * 1024):.1f} MB"
+
+
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        # Keep response tiny (< 64 KB) so cron-job.org never aborts with "output too large"
+        # Keep payload tiny (< 64 KB) so cron-job.org never aborts with "output too large"
         body = b"OK"
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -97,14 +107,14 @@ def parse_whatsapp_target(raw_input: str) -> dict[str, str] | None:
     return None
 
 
-def query_whatsapp_bridge(payload: dict[str, str]) -> dict | None:
+def query_whatsapp_bridge(endpoint: str, payload: dict) -> dict | None:
     if not WHATSAPP_BRIDGE_URL:
         return None
     try:
         res = requests.post(
-            f"{WHATSAPP_BRIDGE_URL}/group-info",
+            f"{WHATSAPP_BRIDGE_URL}{endpoint}",
             json=payload,
-            timeout=12,
+            timeout=20,
         )
         if res.status_code != 200:
             return None
@@ -114,11 +124,132 @@ def query_whatsapp_bridge(payload: dict[str, str]) -> dict | None:
         return None
 
 
+def extract_video_url(text: str) -> str | None:
+    match = URL_PATTERN.search(text or "")
+    if not match:
+        return None
+    url = match.group(0).rstrip(".,!?;:")
+    # Ignore WhatsApp invite links so /tools or link checks don't treat invite URLs as videos
+    if "chat.whatsapp.com/" in url.lower():
+        return None
+    return url
+
+
+def probe_video_url(url: str) -> dict | None:
+    """Inspect a video URL using yt-dlp without downloading full media yet."""
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+    }
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            if not info:
+                return None
+            if "entries" in info and info["entries"]:
+                info = next((e for e in info["entries"] if e), None)
+            if not info:
+                return None
+
+            title = info.get("title") or "Video Link"
+            size = info.get("filesize") or info.get("filesize_approx") or 0
+            return {
+                "url": url,
+                "title": str(title)[:80],
+                "size": int(size or 0),
+            }
+    except Exception:
+        return None
+
+
+def download_video_url(url: str, target_base: str) -> str:
+    """Download a video URL to disk using yt-dlp while enforcing MAX_VIDEO_BYTES."""
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+        "outtmpl": f"{target_base}.%(ext)s",
+        "merge_output_format": "mp4",
+        "max_filesize": MAX_VIDEO_BYTES,
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        downloaded = ydl.prepare_filename(info)
+        if not os.path.exists(downloaded) and os.path.exists(f"{target_base}.mp4"):
+            downloaded = f"{target_base}.mp4"
+        if not os.path.exists(downloaded):
+            raise FileNotFoundError("Downloaded video file not found.")
+        if os.path.getsize(downloaded) > MAX_VIDEO_BYTES:
+            raise ValueError("Downloaded video exceeded 60 MB limit.")
+        return downloaded
+
+
+def run_ffmpeg_enhance(input_path: str, output_path: str, width: str, height: str, bitrate: str) -> None:
+    vf_chain = (
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,"
+        "hqdn3d=1.5:1.5:6:6,eq=contrast=1.06:saturation=1.12,unsharp=5:5:0.8:3:3:0.4"
+    )
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        input_path,
+        "-vf",
+        vf_chain,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-b:v",
+        bitrate,
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        output_path,
+    ]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         f"{g('Pixup Studio')}\n"
-        f"{g('Send a video up to 60 MB to enhance')}\n"
-        f"{g('Commands')}: /pair <phone> | /tools <wa_link> | /img <anime prompt>\n"
+        f"{g('Send a video file or video link (up to 60 MB) to enhance')}\n"
+        f"{g('Commands')}: /help | /status | /pair <phone> | /tools <wa_link> | /img <anime prompt>\n"
+        f"{footer()}"
+    )
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        f"{g('Pixup Help Menu')}\n"
+        f"• {g('Video File or Link')}: {g('Send an MP4/video or paste a video URL (max 60 MB)')}\n"
+        f"• /pair <phone>: {g('Request an 8-digit WhatsApp pairing code')}\n"
+        f"• /tools <wa_link_or_jid>: {g('Get WhatsApp group name, JID, and member count')}\n"
+        f"• /img <prompt>: {g('Fetch anime art from Pinterest (with anime fallback)')}\n"
+        f"• /status: {g('Check bot uptime, bridge status, and size limits')}\n"
+        f"{footer()}"
+    )
+
+
+async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uptime_sec = int(time.time() - START_TIME)
+    mins, secs = divmod(uptime_sec, 60)
+    hrs, mins = divmod(mins, 60)
+    bridge_state = g("Configured") if WHATSAPP_BRIDGE_URL else g("Not Set")
+    ffmpeg_ok = g("Available") if shutil.which("ffmpeg") else g("Missing")
+
+    await update.message.reply_text(
+        f"{g('Pixup System Status')}\n"
+        f"{g('Uptime')}: {hrs}h {mins}m {secs}s\n"
+        f"{g('Max Video Cap')}: {g('60 MB')}\n"
+        f"{g('Standard Bot API File Limit')}: {g('20 MB')}\n"
+        f"{g('FFmpeg')}: {ffmpeg_ok}\n"
+        f"{g('WhatsApp Bridge')}: {bridge_state}\n"
         f"{footer()}"
     )
 
@@ -144,39 +275,28 @@ async def pair_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"{g('Requesting 8-digit pairing code')}...\n{footer()}"
     )
 
-    def request_pair():
-        res = requests.post(
-            f"{WHATSAPP_BRIDGE_URL}/pair",
-            json={"user_id": user_id, "phone": phone},
-            timeout=20,
-        )
-        return res.json()
-
-    try:
-        data = await asyncio.to_thread(request_pair)
-        if not data.get("ok"):
-            await status.edit_text(
-                f"{g('Pairing failed')}: {data.get('error', 'Unknown error')}\n{footer()}"
-            )
-            return
-
-        if data.get("already_connected"):
-            await status.edit_text(
-                f"{g('Your WhatsApp is already paired and connected')}.\n{footer()}"
-            )
-            return
-
-        code = data.get("code", "")
+    data = await asyncio.to_thread(
+        query_whatsapp_bridge, "/pair", {"user_id": user_id, "phone": phone}
+    )
+    if not data:
         await status.edit_text(
-            f"{g('Your Pairing Code')}: `{code}`\n\n"
-            f"{g('Open WhatsApp - Linked Devices - Link a Device - Link with phone number instead and enter this code')}.\n"
-            f"{footer()}",
-            parse_mode="Markdown",
+            f"{g('Could not complete pairing request')}. {g('Check bridge logs or phone format')}.\n{footer()}"
         )
-    except Exception:
+        return
+
+    if data.get("already_connected"):
         await status.edit_text(
-            f"{g('Could not reach WhatsApp bridge')}.\n{footer()}"
+            f"{g('Your WhatsApp is already paired and connected')}.\n{footer()}"
         )
+        return
+
+    code = data.get("code", "")
+    await status.edit_text(
+        f"{g('Your Pairing Code')}: `{code}`\n\n"
+        f"{g('Open WhatsApp - Linked Devices - Link a Device - Link with phone number instead and enter this code')}.\n"
+        f"{footer()}",
+        parse_mode="Markdown",
+    )
 
 
 async def tools_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -212,7 +332,7 @@ async def tools_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"{g('Fetching WhatsApp group info')}...\n{footer()}"
     )
 
-    info = await asyncio.to_thread(query_whatsapp_bridge, parsed)
+    info = await asyncio.to_thread(query_whatsapp_bridge, "/group-info", parsed)
     if not info:
         await status.edit_text(
             f"{g('Could not fetch WhatsApp group info')}.\n"
@@ -327,58 +447,75 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     file_size = getattr(media, "file_size", 0) or 0
     if file_size > MAX_VIDEO_BYTES:
-        size_mb = file_size / (1024 * 1024)
         await msg.reply_text(
-            f"{g('File Too Large')} ({size_mb:.1f} MB)\n"
+            f"{g('File Too Large')} ({format_mb(file_size)})\n"
             f"{g('Max video size is 60 MB')} — {g('trim or compress the clip and try again')}.\n"
             f"{footer()}"
         )
         return
 
     if file_size > BOT_API_DOWNLOAD_LIMIT:
-        size_mb = file_size / (1024 * 1024)
         await msg.reply_text(
-            f"{g('Video Accepted')} ({size_mb:.1f} MB)\n"
-            f"{g('Standard Telegram Bot API blocks bot downloads above 20 MB unless a Local Bot API server or MTProto client is connected')}.\n"
+            f"{g('Video Within 60 MB Cap')} ({format_mb(file_size)})\n"
+            f"{g('Standard Telegram Bot API blocks direct file downloads above 20 MB unless a Local Bot API server or MTProto client is used')}.\n"
             f"{footer()}"
         )
         return
 
-    context.user_data["pending_video_file_id"] = media.file_id
-    size_mb = file_size / (1024 * 1024)
+    context.user_data["pending_video"] = {
+        "source": "telegram",
+        "file_id": media.file_id,
+        "size": file_size,
+    }
     await msg.reply_text(
-        f"{g('Video Ready')} ({size_mb:.1f} MB)\n"
+        f"{g('Video Ready')} ({format_mb(file_size)})\n"
         f"{g('Choose output quality')}:\n{footer()}",
         reply_markup=quality_keyboard(),
     )
 
 
-def run_ffmpeg_enhance(input_path: str, output_path: str, width: str, height: str, bitrate: str) -> None:
-    vf_chain = (
-        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,"
-        "hqdn3d=1.5:1.5:6:6,eq=contrast=1.06:saturation=1.12,unsharp=5:5:0.8:3:3:0.4"
+async def handle_text_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    if not msg or not msg.text:
+        return
+
+    url = extract_video_url(msg.text)
+    if not url:
+        return
+
+    status = await msg.reply_text(
+        f"{g('Checking video link')}...\n{footer()}"
     )
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        input_path,
-        "-vf",
-        vf_chain,
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-b:v",
-        bitrate,
-        "-c:a",
-        "aac",
-        "-b:a",
-        "128k",
-        output_path,
-    ]
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    meta = await asyncio.to_thread(probe_video_url, url)
+
+    if not meta:
+        await status.edit_text(
+            f"{g('Could not read a playable video from that link')}.\n{footer()}"
+        )
+        return
+
+    est_size = meta.get("size", 0)
+    if est_size and est_size > MAX_VIDEO_BYTES:
+        await status.edit_text(
+            f"{g('Link Video Too Large')} ({format_mb(est_size)})\n"
+            f"{g('Max video size is 60 MB')}.\n{footer()}"
+        )
+        return
+
+    context.user_data["pending_video"] = {
+        "source": "url",
+        "url": url,
+        "title": meta.get("title", "Video Link"),
+        "size": est_size,
+    }
+
+    size_line = f"{g('Estimated Size')}: {format_mb(est_size)}\n" if est_size else ""
+    await status.edit_text(
+        f"{g('Link Detected')}: {g(meta.get('title', 'Video Link'))}\n"
+        f"{size_line}"
+        f"{g('Choose output quality')}:\n{footer()}",
+        reply_markup=quality_keyboard(),
+    )
 
 
 async def quality_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -396,25 +533,30 @@ async def quality_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if preset_key not in QUALITY_PRESETS:
         return
 
-    file_id = context.user_data.get("pending_video_file_id")
-    if not file_id:
+    queued = context.user_data.get("pending_video")
+    if not queued:
         await query.message.reply_text(
-            f"{g('No video queued')}. {g('Send a video first')}.\n{footer()}"
+            f"{g('No video or video link queued')}. {g('Send a video or link first')}.\n{footer()}"
         )
         return
 
     width, height, bitrate = QUALITY_PRESETS[preset_key]
     status = await query.message.reply_text(
-        f"{g('Enhancing to')} {g(preset_key)}...\n{footer()}"
+        f"{g('Fetching & enhancing to')} {g(preset_key)}...\n{footer()}"
     )
 
     tmp_dir = tempfile.mkdtemp(prefix="pixup_")
-    in_path = os.path.join(tmp_dir, "input.mp4")
     out_path = os.path.join(tmp_dir, f"out_{preset_key}.mp4")
 
     try:
-        tg_file = await context.bot.get_file(file_id)
-        await tg_file.download_to_drive(custom_path=in_path)
+        if queued.get("source") == "telegram":
+            in_path = os.path.join(tmp_dir, "input.mp4")
+            tg_file = await context.bot.get_file(queued["file_id"])
+            await tg_file.download_to_drive(custom_path=in_path)
+        else:
+            dl_base = os.path.join(tmp_dir, "source_video")
+            in_path = await asyncio.to_thread(download_video_url, queued["url"], dl_base)
+
         await asyncio.to_thread(run_ffmpeg_enhance, in_path, out_path, width, height, bitrate)
 
         with open(out_path, "rb") as video_stream:
@@ -423,13 +565,17 @@ async def quality_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 caption=f"{g('Enhanced')} ({g(preset_key)})\n{footer()}",
             )
         await status.delete()
+    except ValueError as err:
+        await status.edit_text(
+            f"{g('Video Exceeded 60 MB Limit')}: {g(str(err))}\n{footer()}"
+        )
     except subprocess.CalledProcessError:
         await status.edit_text(
             f"{g('FFmpeg processing failed')}. {g('Try a shorter clip or lower preset')}.\n{footer()}"
         )
-    except TelegramError:
+    except Exception:
         await status.edit_text(
-            f"{g('Telegram download or upload error')}. {g('Make sure the file is under 20 MB on standard Bot API')}.\n{footer()}"
+            f"{g('Could not download or enhance video')}. {g('Check link/file size (max 60 MB)')}.\n{footer()}"
         )
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -443,15 +589,10 @@ def main() -> None:
 
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(CommandHandler("pair", pair_cmd))
     app.add_handler(CommandHandler("tools", tools_cmd))
     app.add_handler(CommandHandler("img", img_cmd))
     app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, handle_video))
-    app.add_handler(CallbackQueryHandler(quality_callback, pattern=r"^q:"))
-
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
-
-
-if __name__ == "__main__":
-    main()
-        
+  
