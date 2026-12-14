@@ -263,14 +263,24 @@ def build_name_tags(name: str, style_key: str) -> list[str]:
 
 def build_tag_keyboard(user_id: int, style_key: str) -> InlineKeyboardMarkup:
     r1 = [
-        InlineKeyboardButton(f"{'✓ ' if k == style_key else ''}{g(lbl)}", callback_data=f"tagstyle|{k}|{user_id}")
+        InlineKeyboardButton(
+            f"{'✓ ' if k == style_key else ''}{g(lbl)}",
+            callback_data=f"tagstyle|{k}|{user_id}",
+        )
         for k, lbl in list(TAG_STYLES.items())[:2]
     ]
     r2 = [
-        InlineKeyboardButton(f"{'✓ ' if k == style_key else ''}{g(lbl)}", callback_data=f"tagstyle|{k}|{user_id}")
+        InlineKeyboardButton(
+            f"{'✓ ' if k == style_key else ''}{g(lbl)}",
+            callback_data=f"tagstyle|{k}|{user_id}",
+        )
         for k, lbl in list(TAG_STYLES.items())[2:]
     ]
-    return InlineKeyboardMarkup([r1, r2, [InlineKeyboardButton(f"🎲 {g('Reroll')}", callback_data=f"tagroll|{user_id}")]])
+    return InlineKeyboardMarkup([
+        r1,
+        r2,
+        [InlineKeyboardButton(f"🎲 {g('Reroll')}", callback_data=f"tagroll|{user_id}")],
+    ])
 
 
 def render_tag_card(name: str, style_key: str) -> str:
@@ -291,7 +301,10 @@ async def prompt_tag_options(update: Update, raw_name: str):
         await update.message.reply_text(f"🏷️ {g('Usage: /tag Kira  or  make tag for Kira')}")
         return
     pending_tag_names[uid] = {"name": clean, "style": "gothic"}
-    await update.message.reply_text(render_tag_card(clean, "gothic"), reply_markup=build_tag_keyboard(uid, "gothic"))
+    await update.message.reply_text(
+        render_tag_card(clean, "gothic"),
+        reply_markup=build_tag_keyboard(uid, "gothic"),
+    )
 
 
 async def tag_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -313,25 +326,42 @@ async def tag_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if parts[0] == "tagstyle":
         state["style"] = parts[1]
     try:
-        await query.edit_message_text(render_tag_card(state["name"], state["style"]), reply_markup=build_tag_keyboard(owner_id, state["style"]))
+        await query.edit_message_text(
+            render_tag_card(state["name"], state["style"]),
+            reply_markup=build_tag_keyboard(owner_id, state["style"]),
+        )
     except Exception:
         pass
 
 
 def build_img_keyboard(user_id: int, style_key: str, qual_key: str) -> InlineKeyboardMarkup:
     s_row1 = [
-        InlineKeyboardButton(f"{'✓ ' if k == style_key else ''}{g(v[0])}", callback_data=f"imgstyle|{k}|{user_id}")
+        InlineKeyboardButton(
+            f"{'✓ ' if k == style_key else ''}{g(v[0])}",
+            callback_data=f"imgstyle|{k}|{user_id}",
+        )
         for k, v in list(IMG_STYLES.items())[:2]
     ]
     s_row2 = [
-        InlineKeyboardButton(f"{'✓ ' if k == style_key else ''}{g(v[0])}", callback_data=f"imgstyle|{k}|{user_id}")
+        InlineKeyboardButton(
+            f"{'✓ ' if k == style_key else ''}{g(v[0])}",
+            callback_data=f"imgstyle|{k}|{user_id}",
+        )
         for k, v in list(IMG_STYLES.items())[2:]
     ]
     q_row = [
-        InlineKeyboardButton(f"{'✓ ' if k == qual_key else ''}{g(v[0].split()[0])}", callback_data=f"imgqual|{k}|{user_id}")
+        InlineKeyboardButton(
+            f"{'✓ ' if k == qual_key else ''}{g(v[0].split()[0])}",
+            callback_data=f"imgqual|{k}|{user_id}",
+        )
         for k, v in IMG_QUALITIES.items()
     ]
-    return InlineKeyboardMarkup([s_row1, s_row2, q_row, [InlineKeyboardButton(f"🚀 {g('Generate')}", callback_data=f"imgrun|{user_id}")]])
+    return InlineKeyboardMarkup([
+        s_row1,
+        s_row2,
+        q_row,
+        [InlineKeyboardButton(f"🚀 {g('Generate')}", callback_data=f"imgrun|{user_id}")],
+    ])
 
 
 async def prompt_image_options(update: Update, prompt_text: str):
@@ -394,7 +424,13 @@ async def img_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         img_path = os.path.join(WORK_DIR, f"img_{owner_id}_{query.id}.jpg")
         try:
             loop = asyncio.get_running_loop()
-            data = await loop.run_in_executor(None, generate_image_bytes, state["prompt"], state["style"], state["quality"])
+            data = await loop.run_in_executor(
+                None,
+                generate_image_bytes,
+                state["prompt"],
+                state["style"],
+                state["quality"],
+            )
             with open(img_path, "wb") as f:
                 f.write(data)
             style_name = g(IMG_STYLES[state["style"]][0])
@@ -466,7 +502,13 @@ async def get_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     task = asyncio.create_task(animate_msg(msg, "📥 Fetching video", stop))
     fp = None
     try:
-        fp = await asyncio.get_running_loop().run_in_executor(None, fetch_media, m.group(0), str(update.message.message_id), False)
+        fp = await asyncio.get_running_loop().run_in_executor(
+            None,
+            fetch_media,
+            m.group(0),
+            str(update.message.message_id),
+            False,
+        )
         with open(fp, "rb") as v:
             await update.message.reply_video(
                 video=v,
@@ -497,7 +539,13 @@ async def audio_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     task = asyncio.create_task(animate_msg(msg, "🎧 Extracting audio", stop))
     fp = None
     try:
-        fp = await asyncio.get_running_loop().run_in_executor(None, fetch_media, m.group(0), str(update.message.message_id), True)
+        fp = await asyncio.get_running_loop().run_in_executor(
+            None,
+            fetch_media,
+            m.group(0),
+            str(update.message.message_id),
+            True,
+        )
         with open(fp, "rb") as a:
             await update.message.reply_audio(
                 audio=a,
@@ -521,4 +569,187 @@ def quality_keyboard(user_id: int) -> InlineKeyboardMarkup:
     row1 = [
         InlineKeyboardButton(g("360p"), callback_data=f"enh|360|{user_id}"),
         InlineKeyboardButton(g("480p"), callback_data=f"enh|480|{user_id}"),
-        InlineKeyboardButton(g("10
+        InlineKeyboardButton(g("1080p"), callback_data=f"enh|1080|{user_id}"),
+    ]
+    row2 = [
+        InlineKeyboardButton(g("2K · Soon"), callback_data=f"enh|2k|{user_id}"),
+        InlineKeyboardButton(g("4K · Soon"), callback_data=f"enh|4k|{user_id}"),
+        InlineKeyboardButton(g("8K · Soon"), callback_data=f"enh|8k|{user_id}"),
+    ]
+    return InlineKeyboardMarkup([row1, row2])
+
+
+async def enhance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    if update.message.reply_to_message:
+        rep = update.message.reply_to_message.video or update.message.reply_to_message.document
+        if rep:
+            user_videos[uid] = rep.file_id
+    if uid not in user_videos:
+        await update.message.reply_text(f"📤 {g('Upload a video first, then send /enhance.')}")
+        return
+    await update.message.reply_text(f"✨ {g('Select target quality:')}", reply_markup=quality_keyboard(uid))
+
+
+async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    vid = update.message.video or update.message.document
+    if not vid:
+        return
+    user_videos[uid] = vid.file_id
+    if "enhance" in (update.message.caption or "").lower():
+        await update.message.reply_text(f"✨ {g('Select target quality:')}", reply_markup=quality_keyboard(uid))
+    else:
+        await update.message.reply_text(f"✅ {g('Video ready. Send /enhance to upscale.')}")
+
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    raw = (update.message.text or "").strip()
+    low = raw.lower()
+    if "enhance video quality" in low:
+        await enhance_cmd(update, context)
+    elif m := GEN_IMG_REGEX.match(raw):
+        await prompt_image_options(update, m.group(1))
+    elif m := TAG_TEXT_REGEX.match(raw):
+        await prompt_tag_options(update, m.group(1))
+
+
+def enhance_video(input_path: str, output_path: str, target_height: int):
+    vf = (
+        f"hqdn3d=3:2:2:3,scale=-2:{target_height}:flags=lanczos+accurate_rnd,"
+        f"eq=contrast=1.10:brightness=0.01:saturation=1.15,cas=0.75,unsharp=5:5:0.75:3:3:0.35"
+    )
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-threads",
+        "1",
+        "-i",
+        input_path,
+        "-vf",
+        vf,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "18" if target_height >= 1080 else "21",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "copy",
+        output_path,
+    ]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    _, act = q.data.split("|", 1)
+    uid = q.from_user.id
+    hints = {
+        "get": f"📥 {g('Send /get <video_link>')}",
+        "audio": f"🎧 {g('Send /audio <video_link>')}",
+        "img": f"🎨 {g('Send /img Tanjiro  or  generate img of Tanjiro')}",
+        "tag": f"🏷️ {g('Send /tag Kira  or  make tag for Kira')}",
+        "help": f"📖 {g('Commands: /get, /audio, /enhance, /img, /tag, /status, /about')}",
+        "about": f"⚙️ {g('Pixup Studio')}\n{BRAND_CREDIT}",
+    }
+    if act == "enhance":
+        if uid not in user_videos:
+            await q.message.reply_text(f"📤 {g('Upload a video first, then tap /enhance.')}")
+        else:
+            await q.message.reply_text(
+                f"✨ {g('Select target quality:')}",
+                reply_markup=quality_keyboard(uid),
+            )
+    elif act == "status":
+        await status_cmd(update, context)
+    else:
+        await q.message.reply_text(hints.get(act, f"⚙️ {g('Pixup Studio')}\n{BRAND_CREDIT}"))
+
+
+async def enhance_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    _, res_key, owner_str = q.data.split("|")
+    owner_id = int(owner_str)
+    if q.from_user.id != owner_id:
+        await q.answer(g("Not your menu."), show_alert=True)
+        return
+
+    if res_key in COMING_SOON_TIERS:
+        label = RESOLUTIONS[res_key][0]
+        await q.answer(g(f"{label} upscaling — Coming soon!"), show_alert=True)
+        return
+
+    await q.answer()
+    fid = user_videos.get(owner_id)
+    if not fid:
+        await q.edit_message_text(f"⚠️ {g('Session expired. Upload the video again.')}")
+        return
+
+    label, target_h = RESOLUTIONS[res_key]
+    stop = asyncio.Event()
+    task = asyncio.create_task(animate_msg(q.message, "✨ Upscaling video", stop))
+    in_p = os.path.join(WORK_DIR, f"in_{owner_id}_{q.id}.mp4")
+    out_p = os.path.join(WORK_DIR, f"out_{owner_id}_{q.id}_{res_key}.mp4")
+    try:
+        tgf = await context.bot.get_file(fid)
+        await tgf.download_to_drive(in_p)
+        await asyncio.get_running_loop().run_in_executor(None, enhance_video, in_p, out_p, target_h)
+        orig_kb = os.path.getsize(in_p) // 1024
+        new_kb = os.path.getsize(out_p) // 1024
+        cap = (
+            f"✨ {g(f'ENHANCED ({label})')}\n"
+            f"• {g(f'Original: {orig_kb} KB → New: {new_kb} KB')}\n"
+            f"{BRAND_CREDIT}"
+        )
+        with open(out_p, "rb") as f:
+            await q.message.reply_video(
+                video=f,
+                caption=cap,
+                supports_streaming=True,
+                read_timeout=300,
+                write_timeout=300,
+            )
+        stop.set()
+        await task
+        await q.delete_message()
+    except Exception as e:
+        stop.set()
+        await task
+        await q.edit_message_text(f"❌ {g('Enhance failed')}: {g(str(e)[:180])}")
+    finally:
+        for p in (in_p, out_p):
+            if os.path.exists(p):
+                os.remove(p)
+
+
+def main():
+    start_background_port_server(PORT)
+    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    for cmd, fn in [
+        ("start", start),
+        ("get", get_cmd),
+        ("audio", audio_cmd),
+        ("enhance", enhance_cmd),
+        ("img", img_cmd),
+        ("tag", tag_cmd),
+        ("status", status_cmd),
+        ("help", help_cmd),
+        ("about", about_cmd),
+    ]:
+        app.add_handler(CommandHandler(cmd, fn))
+    app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, handle_video))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu\|"))
+    app.add_handler(CallbackQueryHandler(img_callback, pattern=r"^img(style|qual|run)\|"))
+    app.add_handler(CallbackQueryHandler(tag_callback, pattern=r"^tag(style|roll)\|"))
+    app.add_handler(CallbackQueryHandler(enhance_callback, pattern=r"^enh\|"))
+    print("Pixup bot is running...")
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
