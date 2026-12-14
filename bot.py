@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import logging
 import os
+import random
 import re
 import subprocess
 import threading
@@ -40,9 +41,11 @@ os.makedirs(WORK_DIR, exist_ok=True)
 
 URL_REGEX = re.compile(r"https?://[^\s]+")
 GEN_IMG_REGEX = re.compile(r"^\s*generate\s+(?:img|image)\s+(?:of\s+)?(.+)$", re.IGNORECASE)
+TAG_TEXT_REGEX = re.compile(r"^\s*(?:make|create|generate)?\s*tag\s+(?:for\s+)?(.+)$", re.IGNORECASE)
 
 user_videos: dict[int, str] = {}
 pending_img_prompts: dict[int, dict[str, str]] = {}
+pending_tag_names: dict[int, dict[str, str]] = {}
 
 BOT_START_TIME = datetime.now(timezone.utc)
 
@@ -67,6 +70,23 @@ IMG_QUALITIES = {
     "hd": ("HD (768x768)", 768, 768),
     "ultra": ("Ultra (1024x1024)", 1024, 1024),
 }
+
+TAG_STYLES = {
+    "gothic": "Gothic",
+    "crown": "Crown",
+    "cyber": "Cyber",
+    "minimal": "Minimal",
+}
+
+SMALL_CAPS_MAP = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ",
+)
+
+GOTHIC_MAP = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "𝔞𝔟𝔠𝔡𝔢𝔣𝔤𝔥𝔦𝔧𝔨𝔩𝔪𝔫𝔬𝔭𝔮𝔯𝔰𝔱𝔲𝔳𝔴𝔵𝔶𝔷𝔄𝔅ℭ𝔇𝔈𝔉𝔊ℌℑ𝔍𝔎𝔏𝔐𝔑𝔒𝔓𝔔ℜ𝔖𝔗𝔘𝔙𝔚𝔛𝔜ℨ",
+)
 
 FETCHING_FRAMES = [
     "📥  𝔣𝔢𝔱𝔠𝔥𝔦𝔫𝔤 𝔳𝔦𝔡𝔢𝔬  [ ◉ · · · ]",
@@ -121,18 +141,147 @@ def start_background_port_server(port: int):
     t.start()
 
 
+def build_name_tags(name: str, style_key: str) -> list[str]:
+    clean = " ".join(name.strip().split())
+    sc = clean.translate(SMALL_CAPS_MAP)
+    gt = clean.translate(GOTHIC_MAP)
+
+    pools = {
+        "gothic": [
+            f"† {gt} †",
+            f"『{gt}』✞",
+            f"⚔️ {clean} ✞",
+            f"𝔖𝔥𝔞𝔡𝔬𝔴 {gt}",
+            f"✦ {gt} ✦",
+            f"「{clean}」†",
+        ],
+        "crown": [
+            f"👑 {clean}",
+            f"♛ {sc} ♛",
+            f"『👑』{clean}",
+            f" Sovereign {sc}",
+            f"♔ {clean} ♔",
+            f"✦ 👑 {sc} ✦",
+        ],
+        "cyber": [
+            f"⚡ {sc} // 01",
+            f"『{sc}』⚡",
+            f"◈ {clean} ◈",
+            f"⟦{sc}⟧",
+            f"✦ {sc} ✦",
+            f"⚡ {clean} ⚡",
+        ],
+        "minimal": [
+            f"{sc}",
+            f"• {sc} •",
+            f"「{sc}」",
+            f"{clean} ✦",
+            f"– {sc} –",
+            f"『{clean}』",
+        ],
+    }
+    options = pools.get(style_key, pools["gothic"]).copy()
+    random.shuffle(options)
+    return options[:5]
+
+
+def build_tag_keyboard(user_id: int, selected_style: str) -> InlineKeyboardMarkup:
+    style_row_1 = []
+    style_row_2 = []
+    for idx, (key, label) in enumerate(TAG_STYLES.items()):
+        mark = "✓ " if key == selected_style else ""
+        btn = InlineKeyboardButton(f"{mark}{label}", callback_data=f"tagstyle|{key}|{user_id}")
+        if idx < 2:
+            style_row_1.append(btn)
+        else:
+            style_row_2.append(btn)
+
+    return InlineKeyboardMarkup(
+        [
+            style_row_1,
+            style_row_2,
+            [InlineKeyboardButton("🎲 ℜ𝔢𝔯𝔬𝔩𝔩 𝔗𝔞𝔤𝔰", callback_data=f"tagroll|{user_id}")],
+        ]
+    )
+
+
+def format_tag_message(name: str, style_key: str) -> str:
+    style_label = TAG_STYLES.get(style_key, "Gothic")
+    tags = build_name_tags(name, style_key)
+    lines = "\n".join(f"• {t}" for t in tags)
+    return (
+        f"╔══════════════════════╗\n"
+        f"       🏷️  𝔓ℑ𝔛𝔘𝔓 𝔗𝔄𝔊 𝔊𝔈𝔑\n"
+        f"╚══════════════════════╝\n\n"
+        f"• 𝔑𝔞𝔪𝔢: {name}\n"
+        f"• 𝔖𝔱𝔶𝔩𝔢: {style_label}\n\n"
+        f"━━━  𝔓ℜ𝔈𝔐ℑ𝔘𝔐 𝔗𝔄𝔊𝔖  ━━━\n"
+        f"{lines}\n\n"
+        f"𝔟𝔯𝔬𝔲𝔤𝔥𝔱 𝔱𝔬 𝔲 𝔟𝔶 ℜ𝔈𝔊𝔈𝔑𝔗_𝔗𝔈ℭℌ"
+    )
+
+
+async def prompt_tag_options(update: Update, raw_name: str):
+    user_id = update.effective_user.id
+    clean_name = raw_name.strip()
+    if not clean_name:
+        await update.message.reply_text("🏷️ 𝔘𝔰𝔞𝔤𝔢: /tag Kira  𝔬𝔯  make tag for Kira")
+        return
+
+    pending_tag_names[user_id] = {"name": clean_name, "style": "gothic"}
+    await update.message.reply_text(
+        format_tag_message(clean_name, "gothic"),
+        reply_markup=build_tag_keyboard(user_id, "gothic"),
+    )
+
+
+async def tag_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    name_text = " ".join(context.args) if context.args else ""
+    await prompt_tag_options(update, name_text)
+
+
+async def tag_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    parts = query.data.split("|")
+    action = parts[0]
+    owner_id = int(parts[-1])
+
+    if query.from_user.id != owner_id:
+        await query.answer("This menu is not for you.", show_alert=True)
+        return
+
+    state = pending_tag_names.get(owner_id)
+    if not state:
+        await query.edit_message_text("⚠️ 𝔗𝔞𝔤 𝔰𝔢𝔰𝔰𝔦𝔬𝔫 𝔢𝔵𝔭𝔦𝔯𝔢𝔡. 𝔖𝔢𝔫𝔡 /tag <name> 𝔞𝔤𝔞𝔦𝔫.")
+        return
+
+    if action == "tagstyle":
+        state["style"] = parts[1]
+
+    try:
+        await query.edit_message_text(
+            format_tag_message(state["name"], state["style"]),
+            reply_markup=build_tag_keyboard(owner_id, state["style"]),
+        )
+    except Exception:
+        pass
+
+
 def main_menu_text(first_name: str) -> str:
     return (
         f"╔══════════════════════╗\n"
         f"       ⚔️  𝔓ℑ𝔛𝔘𝔓 ℭ𝔒ℜ𝔈  ⚔️\n"
         f"╚══════════════════════╝\n\n"
         f"𝔚𝔢𝔩𝔠𝔬𝔪𝔢, {first_name}.\n"
-        f"𝔐𝔢𝔡𝔦𝔞 𝔉𝔢𝔱𝔠𝔥𝔢𝔯, 𝔄ℑ ℑ𝔪𝔞𝔤𝔢 & 360–8K 𝔘𝔭𝔰𝔠𝔞𝔩𝔢𝔯\n\n"
+        f"𝔐𝔢𝔡𝔦𝔞 𝔉𝔢𝔱𝔠𝔥𝔢𝔯, 𝔄ℑ ℑ𝔪𝔞𝔤𝔢, 𝔗𝔞𝔤𝔰 & 360–8K 𝔘𝔭𝔰𝔠𝔞𝔩𝔢𝔯\n\n"
         f"━━━  ℭ𝔒𝔐𝔐𝔄𝔑𝔇𝔖  ━━━\n"
         f"▸ /get <link> — 𝔇𝔬𝔴𝔫𝔩𝔬𝔞𝔡 𝔳𝔦𝔡𝔢𝔬 𝔣𝔯𝔬𝔪 𝔩𝔦𝔫𝔨\n"
         f"▸ /audio <link> — 𝔈𝔵𝔱𝔯𝔞𝔠𝔱 𝔐𝔓3 𝔣𝔯𝔬𝔪 𝔩𝔦𝔫𝔨\n"
         f"▸ /enhance — 𝔘𝔭𝔰𝔠𝔞𝔩𝔢 𝔲𝔭𝔩𝔬𝔞𝔡𝔢𝔡 𝔳𝔦𝔡𝔢𝔬 (360–8K)\n"
         f"▸ /img <prompt> — 𝔄ℑ ℑ𝔪𝔞𝔤𝔢 (𝔬𝔯: generate img of ...)\n"
+        f"▸ /tag <name> — 𝔓𝔯𝔢𝔪𝔦𝔲𝔪 𝔫𝔞𝔪𝔢 𝔱𝔞𝔤 𝔤𝔢𝔫𝔢𝔯𝔞𝔱𝔬𝔯\n"
         f"▸ /status — 𝔅𝔬𝔱 𝔲𝔭𝔱𝔦𝔪𝔢 & 𝔰𝔱𝔞𝔱𝔲𝔰\n"
         f"▸ /help — 𝔘𝔰𝔞𝔤𝔢 & 𝔰𝔲𝔭𝔭𝔬𝔯𝔱𝔢𝔡 𝔰𝔦𝔱𝔢𝔰\n"
         f"▸ /about — 𝔖𝔶𝔰𝔱𝔢𝔪 𝔦𝔫𝔣𝔬\n\n"
@@ -152,6 +301,10 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("🎨 𝔄ℑ ℑ𝔪𝔞𝔤𝔢", callback_data="menu|img"),
             ],
             [
+                InlineKeyboardButton("🏷️ 𝔗𝔞𝔤 𝔊𝔢𝔫", callback_data="menu|tag"),
+                InlineKeyboardButton("📡 𝔖𝔱𝔞𝔱𝔲𝔰", callback_data="menu|status"),
+            ],
+            [
                 InlineKeyboardButton("📖 ℌ𝔢𝔩𝔭", callback_data="menu|help"),
                 InlineKeyboardButton("⚙️ 𝔄𝔟𝔬𝔲𝔱", callback_data="menu|about"),
             ],
@@ -166,6 +319,7 @@ async def post_init(application: Application):
         BotCommand("audio", "Extract MP3 audio from a video link"),
         BotCommand("enhance", "Upscale uploaded video (360p to 8K)"),
         BotCommand("img", "Generate AI image with style & quality options"),
+        BotCommand("tag", "Generate stylish name tags"),
         BotCommand("status", "Check bot uptime and status"),
         BotCommand("help", "Show full command guide"),
         BotCommand("about", "About Pixup & REGENT_TECH"),
@@ -224,6 +378,8 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Upload any video, then send /enhance or 'enhance video quality' and pick 360p–8K.\n\n"
         "4️⃣ 𝔄ℑ ℑ𝔪𝔞𝔤𝔢 𝔊𝔢𝔫𝔢𝔯𝔞𝔱𝔬𝔯\n"
         "Send /img Tanjiro or type 'generate img of Tanjiro', then choose Manga/Anime/Cinematic/Cyberpunk and quality.\n\n"
+        "5️⃣ 𝔓𝔯𝔢𝔪𝔦𝔲𝔪 𝔗𝔞𝔤 𝔊𝔢𝔫𝔢𝔯𝔞𝔱𝔬𝔯\n"
+        "Send /tag Kira or type 'make tag for Kira', then pick a style or reroll.\n\n"
         "𝔟𝔯𝔬𝔲𝔤𝔥𝔱 𝔱𝔬 𝔲 𝔟𝔶 ℜ𝔈𝔊𝔈𝔑𝔗_𝔗𝔈ℭℌ"
     )
     await update.message.reply_text(text)
@@ -234,7 +390,7 @@ async def about_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "╔══════════════════════╗\n"
         "       ⚙️  𝔄𝔅𝔒𝔘𝔗 𝔓ℑ𝔛𝔘𝔓\n"
         "╚══════════════════════╝\n\n"
-        "• 𝔈𝔫𝔤𝔦𝔫𝔢: Python + FFmpeg + yt-dlp + AI Image Engine\n"
+        "• 𝔈𝔫𝔤𝔦𝔫𝔢: Python + FFmpeg + yt-dlp + AI Image & Tag Engine\n"
         "• 𝔙𝔦𝔡𝔢𝔬: 360p / 480p / 1080p / 2K / 4K / 8K + MP3\n"
         "• ℑ𝔪𝔞𝔤𝔢: Manga / Anime / Cinematic / Cyberpunk\n"
         "• ℭ𝔯𝔢𝔞𝔱𝔬𝔯: ℜ𝔈𝔊𝔈𝔑𝔗_𝔗𝔈ℭℌ"
@@ -412,140 +568,4 @@ async def img_option_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         f"• 𝔖𝔱𝔶𝔩𝔢: {style_label}\n"
         f"• 𝔔𝔲𝔞𝔩𝔦𝔱𝔶: {qual_label}\n\n"
         f"𝔓𝔦𝔠𝔨 𝔰𝔱𝔶𝔩𝔢 & 𝔮𝔲𝔞𝔩𝔦𝔱𝔶, 𝔱𝔥𝔢𝔫 𝔱𝔞𝔭 𝔊𝔢𝔫𝔢𝔯𝔞𝔱𝔢 𝔑𝔬𝔴:",
-        reply_markup=build_img_options_keyboard(owner_id, state["style"], state["quality"]),
-    )
-
-
-def fetch_media_from_url(url: str, uid: str, audio_only: bool = False) -> str:
-    out_tmpl = os.path.join(WORK_DIR, f"get_{uid}_%(title).40s.%(ext)s")
-    if audio_only:
-        ydl_opts = {
-            "outtmpl": out_tmpl,
-            "format": "bestaudio/best",
-            "postprocessors": [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "192",
-                }
-            ],
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
-        }
-    else:
-        ydl_opts = {
-            "outtmpl": out_tmpl,
-            "format": "best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best",
-            "merge_output_format": "mp4",
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
-            "user_agent": (
-                "Mozilla/5.0 (Linux; Android 13; Pixel 7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Mobile Safari/537.36"
-            ),
-        }
-
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        path = ydl.prepare_filename(info)
-        base = os.path.splitext(path)[0]
-        if audio_only and os.path.exists(base + ".mp3"):
-            return base + ".mp3"
-        if not os.path.exists(path):
-            for ext in (".mp4", ".mkv", ".webm", ".mp3", ".m4a"):
-                if os.path.exists(base + ext):
-                    return base + ext
-        return path
-
-
-async def get_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    raw_args = " ".join(context.args) if context.args else ""
-    match = URL_REGEX.search(raw_args)
-    if not match:
-        await update.message.reply_text("⚔️ 𝔘𝔰𝔞𝔤𝔢: /get <video_link>")
-        return
-
-    url = match.group(0)
-    status_msg = await update.message.reply_text(FETCHING_FRAMES[0])
-    stop_event = asyncio.Event()
-    anim_task = asyncio.create_task(animate_message(status_msg, FETCHING_FRAMES, stop_event))
-
-    file_path = None
-    try:
-        loop = asyncio.get_running_loop()
-        file_path = await loop.run_in_executor(
-            None, fetch_media_from_url, url, str(update.message.message_id), False
-        )
-
-        with open(file_path, "rb") as vid:
-            await update.message.reply_video(
-                video=vid,
-                caption="📥 𝔉𝔢𝔱𝔠𝔥𝔢𝔡 𝔟𝔶 𝔓𝔦𝔵𝔲𝔭 — 𝔟𝔯𝔬𝔲𝔤𝔥𝔱 𝔱𝔬 𝔲 𝔟𝔶 ℜ𝔈𝔊𝔈𝔑𝔗_𝔗𝔈ℭℌ",
-                supports_streaming=True,
-                read_timeout=300,
-                write_timeout=300,
-            )
-        stop_event.set()
-        await anim_task
-        await status_msg.delete()
-    except Exception as e:
-        stop_event.set()
-        await anim_task
-        logger.error("Fetch error: %s", e)
-        await status_msg.edit_text(f"❌ 𝔙𝔦𝔡𝔢𝔬 𝔩𝔦𝔫𝔨 𝔣𝔞𝔦𝔩𝔢𝔡: {str(e)[:180]}")
-    finally:
-        if file_path and os.path.exists(file_path):
-            os.remove(file_path)
-
-
-async def audio_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    raw_args = " ".join(context.args) if context.args else ""
-    match = URL_REGEX.search(raw_args)
-    if not match:
-        await update.message.reply_text("🎧 𝔘𝔰𝔞𝔤𝔢: /audio <video_link>")
-        return
-
-    url = match.group(0)
-    status_msg = await update.message.reply_text(AUDIO_FRAMES[0])
-    stop_event = asyncio.Event()
-    anim_task = asyncio.create_task(animate_message(status_msg, AUDIO_FRAMES, stop_event))
-
-    file_path = None
-    try:
-        loop = asyncio.get_running_loop()
-        file_path = await loop.run_in_executor(
-            None, fetch_media_from_url, url, str(update.message.message_id), True
-        )
-
-        with open(file_path, "rb") as aud:
-            await update.message.reply_audio(
-                audio=aud,
-                caption="🎧 𝔈𝔵𝔱𝔯𝔞𝔠𝔱𝔢𝔡 𝔟𝔶 𝔓𝔦𝔵𝔲𝔭 — 𝔟𝔯𝔬𝔲𝔤𝔥𝔱 𝔱𝔬 𝔲 𝔟𝔶 ℜ𝔈𝔊𝔈𝔑𝔗_𝔗𝔈ℭℌ",
-                read_timeout=300,
-                write_timeout=300,
-            )
-        stop_event.set()
-        await anim_task
-        await status_msg.delete()
-    except Exception as e:
-        stop_event.set()
-        await anim_task
-        logger.error("Audio error: %s", e)
-        await status_msg.edit_text(f"❌ 𝔄𝔲𝔡𝔦𝔬 𝔢𝔵𝔱𝔯𝔞𝔠𝔱 𝔣𝔞𝔦𝔩𝔢𝔡: {str(e)[:180]}")
-    finally:
-        if file_path and os.path.exists(file_path):
-            os.remove(file_path)
-
-
-def build_quality_keyboard(user_id: int) -> InlineKeyboardMarkup:
-    rows = [
-        [
-            InlineKeyboardButton("360p", callback_data=f"enh|360|{user_id}"),
-            InlineKeyboardButton("480p", callback_data=f"enh|480|{user_id}"),
-            InlineKeyboardButton("1080p", callback_data=f"enh|1080|{user_id}"),
-        ],
-        [
-            InlineKeyboardButton(
+        reply_markup=build
