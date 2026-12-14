@@ -28,8 +28,8 @@ PORT = int(os.environ.get("PORT", "8080"))
 WHATSAPP_BRIDGE_URL = os.environ.get("WHATSAPP_BRIDGE_URL", "").strip().rstrip("/")
 START_BANNER_URL = os.environ.get("START_BANNER_URL", "").strip()
 
-MAX_VIDEO_BYTES = 60 * 1024 * 1024  # 60 MB max video size cap
-BOT_API_DOWNLOAD_LIMIT = 20 * 1024 * 1024  # Standard Telegram Bot API getFile ceiling
+MAX_VIDEO_BYTES = 60 * 1024 * 1024
+BOT_API_DOWNLOAD_LIMIT = 20 * 1024 * 1024
 START_TIME = time.time()
 
 GOTHIC_MAP = str.maketrans(
@@ -39,9 +39,9 @@ GOTHIC_MAP = str.maketrans(
 )
 
 QUALITY_PRESETS = {
-    "480p": ("854", "480", "1200k"),
-    "720p": ("1280", "720", "2500k"),
-    "1080p": ("1920", "1080", "4500k"),
+    "480p": ("854", "480", "1100k"),
+    "720p": ("1280", "720", "2200k"),
+    "1080p": ("1920", "1080", "3800k"),
 }
 
 URL_PATTERN = re.compile(r"https?://[^\s<>()]+", re.IGNORECASE)
@@ -124,21 +124,21 @@ def parse_whatsapp_target(raw_input: str) -> dict[str, str] | None:
     return {"mode": "search", "query": text}
 
 
-def call_bridge(endpoint: str, payload: dict) -> dict | None:
+def call_bridge(endpoint: str, payload: dict) -> tuple[dict | None, str | None]:
     if not WHATSAPP_BRIDGE_URL:
-        return None
+        return None, "WHATSAPP_BRIDGE_URL is not set on bot service"
     try:
         res = requests.post(
             f"{WHATSAPP_BRIDGE_URL}{endpoint}",
             json=payload,
-            timeout=20,
+            timeout=25,
         )
-        if res.status_code != 200:
-            return None
-        data = res.json()
-        return data if data.get("ok") else None
-    except Exception:
-        return None
+        data = res.json() if res.content else {}
+        if res.status_code != 200 or not data.get("ok"):
+            return None, data.get("error") or f"Bridge HTTP {res.status_code}"
+        return data, None
+    except Exception as exc:
+        return None, str(exc)
 
 
 def extract_video_url(text: str) -> str | None:
@@ -157,6 +157,7 @@ def probe_video_url(url: str) -> dict | None:
         "no_warnings": True,
         "skip_download": True,
         "noplaylist": True,
+        "socket_timeout": 15,
     }
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -167,7 +168,6 @@ def probe_video_url(url: str) -> dict | None:
                 info = next((e for e in info["entries"] if e), None)
             if not info:
                 return None
-
             title = info.get("title") or "Video Link"
             size = info.get("filesize") or info.get("filesize_approx") or 0
             return {
@@ -184,7 +184,8 @@ def download_video_url(url: str, target_base: str) -> str:
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+        "socket_timeout": 20,
+        "format": "best[ext=mp4]/best",
         "outtmpl": f"{target_base}.%(ext)s",
         "merge_output_format": "mp4",
         "max_filesize": MAX_VIDEO_BYTES,
@@ -202,14 +203,17 @@ def download_video_url(url: str, target_base: str) -> str:
 
 
 def run_ffmpeg_enhance(input_path: str, output_path: str, width: str, height: str, bitrate: str) -> None:
+    # Fast preset + threads keeps Render CPU usage predictable
     vf_chain = (
         f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
         f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,"
-        "hqdn3d=1.5:1.5:6:6,eq=contrast=1.06:saturation=1.12,unsharp=5:5:0.8:3:3:0.4"
+        "eq=contrast=1.06:saturation=1.12,unsharp=3:3:0.6:3:3:0.3"
     )
     cmd = [
         "ffmpeg",
         "-y",
+        "-threads",
+        "2",
         "-i",
         input_path,
         "-vf",
@@ -217,16 +221,70 @@ def run_ffmpeg_enhance(input_path: str, output_path: str, width: str, height: st
         "-c:v",
         "libx264",
         "-preset",
-        "veryfast",
+        "ultrafast",
         "-b:v",
         bitrate,
         "-c:a",
         "aac",
         "-b:a",
         "128k",
+        "-movflags",
+        "+faststart",
         output_path,
     ]
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    subprocess.run(
+        cmd,
+        check=True,
+        timeout=180,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+
+
+async def queue_video_from_url(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str) -> None:
+    status = await update.message.reply_text(
+        f"⏳ {g('Fetching video info')}...\n{footer()}"
+    )
+    meta = await asyncio.to_thread(probe_video_url, url)
+    if not meta:
+        await status.edit_text(
+            f"✖ {g('Could not read a playable video from that link')}.\n{footer()}"
+        )
+        return
+
+    est_size = meta.get("size", 0)
+    if est_size and est_size > MAX_VIDEO_BYTES:
+        await status.edit_text(
+            f"✖ {g('Link Video Too Large')} ({format_mb(est_size)})\n"
+            f"{g('Max video size is 60 MB')}.\n{footer()}"
+        )
+        return
+
+    context.user_data["pending_video"] = {
+        "source": "url",
+        "url": url,
+        "title": meta.get("title", "Video Link"),
+        "size": est_size,
+    }
+
+    size_line = f"◈ {g('Estimated Size')}: {format_mb(est_size)}\n" if est_size else ""
+    await status.edit_text(
+        f"✔ {g('Link Ready')}: {g(meta.get('title', 'Video Link'))}\n"
+        f"{size_line}"
+        f"{g('Choose output quality')}:\n{footer()}",
+        reply_markup=quality_keyboard(),
+    )
+
+
+async def fetch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    raw = " ".join(context.args).strip()
+    url = extract_video_url(raw) if raw else None
+    if not url:
+        await update.message.reply_text(
+            f"◈ {g('Usage')}: /fetch <video_url>\n{footer()}"
+        )
+        return
+    await queue_video_from_url(update, context, url)
 
 
 async def run_group_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE, raw_query: str) -> None:
@@ -234,12 +292,6 @@ async def run_group_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE, r
     if not parsed:
         await update.message.reply_text(
             f"✦ {g('Send a WhatsApp group name, invite link, or JID')}.\n{footer()}"
-        )
-        return
-
-    if not WHATSAPP_BRIDGE_URL:
-        await update.message.reply_text(
-            f"⚠ {g('WhatsApp bridge not configured')}.\n{footer()}"
         )
         return
 
@@ -254,10 +306,10 @@ async def run_group_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE, r
         if "invite_code" in parsed:
             payload["invite_code"] = parsed["invite_code"]
 
-        info = await asyncio.to_thread(call_bridge, "/group-info", payload)
+        info, err = await asyncio.to_thread(call_bridge, "/group-info", payload)
         if not info:
             await status.edit_text(
-                f"✖ {g('Could not fetch WhatsApp group info')}.\n{footer()}"
+                f"✖ {g('Bridge error')}: {g(str(err or 'Could not fetch group info'))}.\n{footer()}"
             )
             return
 
@@ -275,10 +327,16 @@ async def run_group_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE, r
         )
         return
 
-    data = await asyncio.to_thread(
+    data, err = await asyncio.to_thread(
         call_bridge, "/search-group", {"query": parsed["query"]}
     )
-    matches = (data or {}).get("matches") or []
+    if not data:
+        await status.edit_text(
+            f"✖ {g('Bridge error')}: {g(str(err or 'Group search failed'))}.\n{footer()}"
+        )
+        return
+
+    matches = data.get("matches") or []
     if not matches:
         await status.edit_text(
             f"✖ {g('No matches for')} \"{g(parsed['query'])}\".\n{footer()}"
@@ -305,7 +363,8 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"✦ {g('Pixup Studio')} ✦\n"
         f"{g('Send a video file or video link (up to 60 MB) to enhance')}\n\n"
         f"◈ {g('Commands')}\n"
-        f"• /pair <phone> — {g('Pair WhatsApp (8-digit code)')}\n"
+        f"• /fetch <url> — {g('Fetch video link to enhance')}\n"
+        f"• /pair <phone> — {g('Pair WhatsApp (Chrome / Ubuntu)')}\n"
         f"• /tools <group_name_or_link> — {g('Find WhatsApp group')}\n"
         f"• /wanum <lid|user|phone> — {g('Lookup WhatsApp account')}\n"
         f"• /img <prompt> — {g('Anime art search')}\n"
@@ -331,6 +390,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         f"✦ {g('Pixup Help Menu')} ✦\n"
+        f"• /fetch <url>: {g('Load a video URL for enhancement')}\n"
         f"• {g('Video File or Link')}: {g('Send a video or video URL (max 60 MB)')}\n"
         f"• /pair <phone>: {g('Pair WhatsApp with an 8-digit code')}\n"
         f"• /tools <group_name_or_link>: {g('Find WhatsApp group by name, link, or JID')}\n"
@@ -368,24 +428,18 @@ async def pair_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
 
-    if not WHATSAPP_BRIDGE_URL:
-        await update.message.reply_text(
-            f"⚠ {g('WhatsApp bridge not configured')}.\n{footer()}"
-        )
-        return
-
     phone = re.sub(r"\D", "", context.args[0])
     user_id = update.effective_user.id
     status = await update.message.reply_text(
-        f"⏳ {g('Requesting 8-digit pairing code')}...\n{footer()}"
+        f"⏳ {g('Requesting 8-digit pairing code (Chrome / Ubuntu)')}...\n{footer()}"
     )
 
-    data = await asyncio.to_thread(
+    data, err = await asyncio.to_thread(
         call_bridge, "/pair", {"user_id": user_id, "phone": phone}
     )
     if not data:
         await status.edit_text(
-            f"✖ {g('Could not complete pairing request')}. {g('Check bridge logs or phone format')}.\n{footer()}"
+            f"✖ {g('Bridge connection failed')}: {g(str(err or 'Check WHATSAPP_BRIDGE_URL and bridge service'))}.\n{footer()}"
         )
         return
 
@@ -397,7 +451,8 @@ async def pair_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     code = data.get("code", "")
     await status.edit_text(
-        f"◈ {g('Your Pairing Code')}: `{code}`\n\n"
+        f"◈ {g('Your Pairing Code')}: `{code}`\n"
+        f"◈ {g('Device')}: {g('Chrome / Ubuntu')}\n\n"
         f"{g('Open WhatsApp - Linked Devices - Link a Device - Link with phone number instead and enter this code')}.\n"
         f"{footer()}",
         parse_mode="Markdown",
@@ -430,24 +485,18 @@ async def wanum_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
 
-    if not WHATSAPP_BRIDGE_URL:
-        await update.message.reply_text(
-            f"⚠ {g('WhatsApp bridge not configured')}.\n{footer()}"
-        )
-        return
-
     status = await update.message.reply_text(
         f"⏳ {g('Checking WhatsApp lookup')}...\n{footer()}"
     )
 
-    data = await asyncio.to_thread(
+    data, err = await asyncio.to_thread(
         call_bridge,
         "/check-number",
         {"user_id": str(update.effective_user.id), "query": raw_input},
     )
     if not data:
         await status.edit_text(
-            f"✖ {g('Could not check lookup')}. {g('Ensure WhatsApp is connected')}.\n{footer()}"
+            f"✖ {g('Bridge error')}: {g(str(err or 'Ensure WhatsApp is connected'))}.\n{footer()}"
         )
         return
 
@@ -623,39 +672,7 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not url:
         return
 
-    status = await msg.reply_text(
-        f"⏳ {g('Checking video link')}...\n{footer()}"
-    )
-    meta = await asyncio.to_thread(probe_video_url, url)
-
-    if not meta:
-        await status.edit_text(
-            f"✖ {g('Could not read a playable video from that link')}.\n{footer()}"
-        )
-        return
-
-    est_size = meta.get("size", 0)
-    if est_size and est_size > MAX_VIDEO_BYTES:
-        await status.edit_text(
-            f"✖ {g('Link Video Too Large')} ({format_mb(est_size)})\n"
-            f"{g('Max video size is 60 MB')}.\n{footer()}"
-        )
-        return
-
-    context.user_data["pending_video"] = {
-        "source": "url",
-        "url": url,
-        "title": meta.get("title", "Video Link"),
-        "size": est_size,
-    }
-
-    size_line = f"◈ {g('Estimated Size')}: {format_mb(est_size)}\n" if est_size else ""
-    await status.edit_text(
-        f"✔ {g('Link Detected')}: {g(meta.get('title', 'Video Link'))}\n"
-        f"{size_line}"
-        f"{g('Choose output quality')}:\n{footer()}",
-        reply_markup=quality_keyboard(),
-    )
+    await queue_video_from_url(update, context, url)
 
 
 async def quality_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -705,6 +722,10 @@ async def quality_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 caption=f"✔ {g('Enhanced')} ({g(preset_key)})\n{footer()}",
             )
         await status.delete()
+    except subprocess.TimeoutExpired:
+        await status.edit_text(
+            f"✖ {g('Video processing timed out')}. {g('Try a shorter clip or 480p/720p')}.\n{footer()}"
+        )
     except ValueError as err:
         await status.edit_text(
             f"✖ {g('Video Exceeded 60 MB Limit')}: {g(str(err))}\n{footer()}"
@@ -731,6 +752,7 @@ def main() -> None:
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("status", status_cmd))
+    app.add_handler(CommandHandler("fetch", fetch_cmd))
     app.add_handler(CommandHandler("pair", pair_cmd))
     app.add_handler(CommandHandler("tools", tools_cmd))
     app.add_handler(CommandHandler("wanum", wanum_cmd))
