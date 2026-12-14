@@ -19,8 +19,6 @@ const app = express();
 app.use(express.json());
 
 const sessions = new Map();
-
-// In-memory + disk-backed maps for LID <-> JID/Phone and username/name lookups
 const lidToPhone = new Map();
 const phoneToLid = new Map();
 const nameToRecord = new Map();
@@ -74,8 +72,7 @@ function recordIdentity({ lid, phone, jid, username, pushName }) {
     jid ||
     (cleanPhone ? `${cleanPhone}@s.whatsapp.net` : cleanLid ? `${cleanLid}@lid` : null);
 
-  const candidates = [username, pushName].filter(Boolean);
-  for (const rawName of candidates) {
+  for (const rawName of [username, pushName].filter(Boolean)) {
     const key = String(rawName).trim().toLowerCase().replace(/^@+/, "");
     if (!key) continue;
     const existing = nameToRecord.get(key) || {};
@@ -91,25 +88,22 @@ function recordIdentity({ lid, phone, jid, username, pushName }) {
     }
   }
 
-  if (changed) {
-    savePersistedMap();
-  }
+  if (changed) savePersistedMap();
 }
 
 function attachIdentityListeners(sock) {
   sock.ev.on("messages.upsert", ({ messages }) => {
     for (const m of messages || []) {
       const k = m.key || {};
-      const participant = k.participant || "";
-      const remoteJid = k.remoteJid || "";
-      const sender = participant || (!remoteJid.endsWith("@g.us") ? remoteJid : "");
-      if (sender.endsWith("@lid")) {
+      const sender =
+        k.participant || (!String(k.remoteJid || "").endsWith("@g.us") ? k.remoteJid : "");
+      if (String(sender).endsWith("@lid")) {
         recordIdentity({
           lid: sender,
           phone: k.participantPn || k.senderPn || null,
           pushName: m.pushName || null,
         });
-      } else if (sender.endsWith("@s.whatsapp.net")) {
+      } else if (String(sender).endsWith("@s.whatsapp.net")) {
         recordIdentity({
           phone: sender,
           jid: sender,
@@ -162,7 +156,7 @@ async function harvestGroupParticipants(sock) {
       }
     }
   } catch {
-    // Ignore transient harvest failures
+    // Ignore transient harvest errors
   }
 }
 
@@ -196,7 +190,7 @@ async function getOrCreateSession(userId, phoneForPairing = null) {
     version,
     logger: pino({ level: "silent" }),
     auth: state,
-    browser: ["Ubuntu", "Chrome", "20.0.04"],
+    browser: ["Chrome", "Ubuntu", "20.0.04"],
   });
 
   const entry = { sock, connected: false };
@@ -208,7 +202,7 @@ async function getOrCreateSession(userId, phoneForPairing = null) {
   sock.ev.on("connection.update", ({ connection, lastDisconnect }) => {
     if (connection === "open") {
       entry.connected = true;
-      console.log(`[${key}] WhatsApp connected`);
+      console.log(`[${key}] WhatsApp connected (Chrome / Ubuntu)`);
       harvestGroupParticipants(sock);
     } else if (connection === "close") {
       entry.connected = false;
@@ -222,7 +216,6 @@ async function getOrCreateSession(userId, phoneForPairing = null) {
         fs.rmSync(sessionDir, { recursive: true, force: true });
         console.log(`[${key}] Logged out, session cleared`);
       } else {
-        console.log(`[${key}] Disconnected (${statusCode}), reconnecting...`);
         setTimeout(() => getOrCreateSession(key), 2000);
       }
     }
@@ -278,43 +271,31 @@ app.post("/pair", async (req, res) => {
 app.post("/group-info", async (req, res) => {
   const { user_id, invite_code, jid } = req.body || {};
   const active = getSession(user_id);
-
   if (!active) {
-    return res.status(503).json({
-      ok: false,
-      error: "No connected WhatsApp session. Pair first with /pair <phone>.",
-    });
+    return res.status(503).json({ ok: false, error: "No connected WhatsApp session" });
   }
 
   try {
     if (jid) {
       const meta = await active.sock.groupMetadata(jid);
-      const count =
-        meta.size ??
-        (Array.isArray(meta.participants) ? meta.participants.length : null);
-
       return res.json({
         ok: true,
         name: meta.subject || "Unknown Group",
         jid: meta.id || jid,
-        member_count: count,
+        member_count:
+          meta.size ?? (Array.isArray(meta.participants) ? meta.participants.length : null),
       });
     }
-
     if (invite_code) {
       const info = await active.sock.groupGetInviteInfo(invite_code);
-      const count =
-        info.size ??
-        (Array.isArray(info.participants) ? info.participants.length : null);
-
       return res.json({
         ok: true,
         name: info.subject || "Unknown Group",
         jid: info.id || "Unknown",
-        member_count: count,
+        member_count:
+          info.size ?? (Array.isArray(info.participants) ? info.participants.length : null),
       });
     }
-
     return res.status(400).json({ ok: false, error: "Provide invite_code or jid" });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err?.message || "Group lookup failed" });
@@ -324,12 +305,8 @@ app.post("/group-info", async (req, res) => {
 app.post("/search-group", async (req, res) => {
   const { query } = req.body || {};
   const connected = getAllConnectedSessions();
-
   if (connected.length === 0) {
-    return res.status(503).json({
-      ok: false,
-      error: "Bridge has no active WhatsApp session yet",
-    });
+    return res.status(503).json({ ok: false, error: "Bridge has no active WhatsApp session yet" });
   }
 
   const needle = String(query || "").trim().toLowerCase();
@@ -339,7 +316,6 @@ app.post("/search-group", async (req, res) => {
 
   try {
     const byJid = new Map();
-
     for (const entry of connected) {
       try {
         const groupsObj = await entry.sock.groupFetchAllParticipating();
@@ -353,13 +329,11 @@ app.post("/search-group", async (req, res) => {
             } catch {
               inviteLink = null;
             }
-
             byJid.set(gr.id, {
               name: subject || "Unknown Group",
               jid: gr.id,
               member_count:
-                gr.size ??
-                (Array.isArray(gr.participants) ? gr.participants.length : null),
+                gr.size ?? (Array.isArray(gr.participants) ? gr.participants.length : null),
               invite_link: inviteLink,
             });
           }
@@ -368,24 +342,17 @@ app.post("/search-group", async (req, res) => {
         console.error("Session group scan failed:", err?.message || err);
       }
     }
-
-    const matches = [...byJid.values()].slice(0, 20);
-    return res.json({ ok: true, matches });
+    return res.json({ ok: true, matches: [...byJid.values()].slice(0, 20) });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err?.message || "Group search failed" });
   }
 });
 
-// Resolve LID, @lid, username/@username, or phone number
 app.post("/check-number", async (req, res) => {
   const { user_id, phone, query } = req.body || {};
   const active = getSession(user_id);
-
   if (!active) {
-    return res.status(503).json({
-      ok: false,
-      error: "No connected WhatsApp session. Pair first with /pair <phone>.",
-    });
+    return res.status(503).json({ ok: false, error: "No connected WhatsApp session" });
   }
 
   await harvestGroupParticipants(active.sock);
@@ -399,10 +366,8 @@ app.post("/check-number", async (req, res) => {
   const cleanDigits = rawInput.replace(/\D/g, "");
   const cleanNameKey = rawInput.toLowerCase().replace(/^@+/, "");
 
-  // 1. Check learned LID mapping first if explicitly @lid or digits matching a known LID
   if (isExplicitLid || (cleanDigits && lidToPhone.has(cleanDigits))) {
-    const lidDigits = cleanDigits;
-    const mappedPhone = lidToPhone.get(lidDigits);
+    const mappedPhone = lidToPhone.get(cleanDigits);
     if (mappedPhone) {
       const waId = `${mappedPhone}@s.whatsapp.net`;
       let statusText = null;
@@ -417,24 +382,22 @@ app.post("/check-number", async (req, res) => {
         kind: "lid",
         found: true,
         exists: true,
-        lid: `${lidDigits}@lid`,
+        lid: `${cleanDigits}@lid`,
         phone: mappedPhone,
         jid: waId,
         status: statusText,
       });
     }
-
     return res.json({
       ok: true,
       kind: "lid",
       found: false,
       exists: false,
-      lid: lidDigits || rawInput,
+      lid: cleanDigits || rawInput,
       not_in_map: true,
     });
   }
 
-  // 2. Check learned username / contact map if input contains letters
   if (/[a-zA-Z_]/.test(rawInput)) {
     const rec =
       nameToRecord.get(cleanNameKey) ||
@@ -452,7 +415,6 @@ app.post("/check-number", async (req, res) => {
         jid: rec.jid || null,
       });
     }
-
     return res.json({
       ok: true,
       kind: "username",
@@ -463,7 +425,6 @@ app.post("/check-number", async (req, res) => {
     });
   }
 
-  // 3. Otherwise treat digits as a phone number and query WhatsApp directly
   if (cleanDigits.length < 7) {
     return res.status(400).json({ ok: false, error: "Valid LID, username, or phone required" });
   }
@@ -472,7 +433,6 @@ app.post("/check-number", async (req, res) => {
     const waId = `${cleanDigits}@s.whatsapp.net`;
     const results = await active.sock.onWhatsApp(waId);
     const hit = Array.isArray(results) && results.length > 0 ? results[0] : null;
-
     if (!hit || !hit.exists) {
       return res.json({ ok: true, kind: "phone", exists: false, phone: cleanDigits });
     }
@@ -503,6 +463,6 @@ app.post("/check-number", async (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`Multi-user WhatsApp bridge listening on port ${PORT}`);
+  console.log(`Multi-user WhatsApp bridge (Chrome / Ubuntu) listening on port ${PORT}`);
 });
-    
+                     
