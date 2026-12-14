@@ -26,6 +26,7 @@ import yt_dlp
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 PORT = int(os.environ.get("PORT", "8080"))
 WHATSAPP_BRIDGE_URL = os.environ.get("WHATSAPP_BRIDGE_URL", "").strip().rstrip("/")
+START_BANNER_URL = os.environ.get("START_BANNER_URL", "").strip()
 
 MAX_VIDEO_BYTES = 60 * 1024 * 1024  # 60 MB max video size cap
 BOT_API_DOWNLOAD_LIMIT = 20 * 1024 * 1024  # Standard Telegram Bot API getFile ceiling
@@ -60,7 +61,6 @@ def format_mb(num_bytes: int) -> str:
 
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        # Keep response tiny (< 64 KB) so cron-job.org never aborts with "output too large"
         body = b"OK"
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -76,6 +76,21 @@ def start_health_server() -> None:
     server = ThreadingHTTPServer(("0.0.0.0", PORT), HealthHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
+
+
+def add_to_gc_keyboard(bot_username: str | None) -> InlineKeyboardMarkup | None:
+    if not bot_username:
+        return None
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    g("Add to GC"),
+                    url=f"https://t.me/{bot_username}?startgroup=true",
+                )
+            ]
+        ]
+    )
 
 
 def quality_keyboard() -> InlineKeyboardMarkup:
@@ -218,18 +233,18 @@ async def run_group_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE, r
     parsed = parse_whatsapp_target(raw_query)
     if not parsed:
         await update.message.reply_text(
-            f"{g('Send a WhatsApp group name, invite link, or JID')}.\n{footer()}"
+            f"✦ {g('Send a WhatsApp group name, invite link, or JID')}.\n{footer()}"
         )
         return
 
     if not WHATSAPP_BRIDGE_URL:
         await update.message.reply_text(
-            f"{g('WhatsApp bridge not configured')}.\n{footer()}"
+            f"⚠ {g('WhatsApp bridge not configured')}.\n{footer()}"
         )
         return
 
     status = await update.message.reply_text(
-        f"{g('Searching WhatsApp group')}...\n{footer()}"
+        f"⏳ {g('Searching WhatsApp group')}...\n{footer()}"
     )
 
     if parsed["mode"] == "info":
@@ -242,7 +257,7 @@ async def run_group_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE, r
         info = await asyncio.to_thread(call_bridge, "/group-info", payload)
         if not info:
             await status.edit_text(
-                f"{g('Could not fetch WhatsApp group info')}.\n{footer()}"
+                f"✖ {g('Could not fetch WhatsApp group info')}.\n{footer()}"
             )
             return
 
@@ -252,26 +267,25 @@ async def run_group_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE, r
         members_display = str(member_count) if member_count is not None else "Unknown"
 
         await status.edit_text(
-            f"{g('Group Name')}: {g(group_name)}\n"
-            f"{g('Group JID')}: `{group_jid}`\n"
-            f"{g('Members')}: {g(members_display)}\n"
+            f"◈ {g('Group Name')}: {g(group_name)}\n"
+            f"◈ {g('Group JID')}: `{group_jid}`\n"
+            f"◈ {g('Members')}: {g(members_display)}\n"
             f"{footer()}",
             parse_mode="Markdown",
         )
         return
 
-    # Group name search does not require user pairing
     data = await asyncio.to_thread(
         call_bridge, "/search-group", {"query": parsed["query"]}
     )
     matches = (data or {}).get("matches") or []
     if not matches:
         await status.edit_text(
-            f"{g('No matches for')} \"{g(parsed['query'])}\".\n{footer()}"
+            f"✖ {g('No matches for')} \"{g(parsed['query'])}\".\n{footer()}"
         )
         return
 
-    lines = [f"{g('Group Matches')} ({len(matches)}):"]
+    lines = [f"◈ {g('Group Matches')} ({len(matches)}):"]
     for item in matches:
         m_name = g(str(item.get("name") or "Unknown Group"))
         m_jid = str(item.get("jid") or "Unknown")
@@ -287,17 +301,36 @@ async def run_group_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE, r
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(
-        f"{g('Pixup Studio')}\n"
-        f"{g('Send a video file or video link (up to 60 MB) to enhance')}\n"
-        f"{g('Commands')}: /pair <phone> | /tools <group_name_or_link> | /wanum <lid|user|phone> | /img <anime prompt>\n"
+    caption = (
+        f"✦ {g('Pixup Studio')} ✦\n"
+        f"{g('Send a video file or video link (up to 60 MB) to enhance')}\n\n"
+        f"◈ {g('Commands')}\n"
+        f"• /pair <phone> — {g('Pair WhatsApp (8-digit code)')}\n"
+        f"• /tools <group_name_or_link> — {g('Find WhatsApp group')}\n"
+        f"• /wanum <lid|user|phone> — {g('Lookup WhatsApp account')}\n"
+        f"• /img <prompt> — {g('Anime art search')}\n"
+        f"• /help & /status — {g('Menu & system info')}\n\n"
         f"{footer()}"
     )
+    markup = add_to_gc_keyboard(context.bot.username)
+
+    if START_BANNER_URL:
+        try:
+            await update.message.reply_photo(
+                photo=START_BANNER_URL,
+                caption=caption,
+                reply_markup=markup,
+            )
+            return
+        except TelegramError:
+            pass
+
+    await update.message.reply_text(caption, reply_markup=markup)
 
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        f"{g('Pixup Help Menu')}\n"
+        f"✦ {g('Pixup Help Menu')} ✦\n"
         f"• {g('Video File or Link')}: {g('Send a video or video URL (max 60 MB)')}\n"
         f"• /pair <phone>: {g('Pair WhatsApp with an 8-digit code')}\n"
         f"• /tools <group_name_or_link>: {g('Find WhatsApp group by name, link, or JID')}\n"
@@ -316,12 +349,12 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     ffmpeg_ok = g("Available") if shutil.which("ffmpeg") else g("Missing")
 
     await update.message.reply_text(
-        f"{g('Pixup System Status')}\n"
-        f"{g('Uptime')}: {hrs}h {mins}m {secs}s\n"
-        f"{g('Max Video Cap')}: {g('60 MB')}\n"
-        f"{g('Standard Bot API File Limit')}: {g('20 MB')}\n"
-        f"{g('FFmpeg')}: {ffmpeg_ok}\n"
-        f"{g('WhatsApp Bridge')}: {bridge_state}\n"
+        f"✦ {g('Pixup System Status')} ✦\n"
+        f"◈ {g('Uptime')}: {hrs}h {mins}m {secs}s\n"
+        f"◈ {g('Max Video Cap')}: {g('60 MB')}\n"
+        f"◈ {g('Standard Bot API File Limit')}: {g('20 MB')}\n"
+        f"◈ {g('FFmpeg')}: {ffmpeg_ok}\n"
+        f"◈ {g('WhatsApp Bridge')}: {bridge_state}\n"
         f"{footer()}"
     )
 
@@ -329,22 +362,22 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 async def pair_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not context.args:
         await update.message.reply_text(
-            f"{g('Usage')}: /pair <phone_with_country_code>\n"
-            f"{g('Example')}: /pair 2347012345678\n"
+            f"◈ {g('Usage')}: /pair <phone_with_country_code>\n"
+            f"◈ {g('Example')}: /pair 2347012345678\n"
             f"{footer()}"
         )
         return
 
     if not WHATSAPP_BRIDGE_URL:
         await update.message.reply_text(
-            f"{g('WhatsApp bridge not configured')}.\n{footer()}"
+            f"⚠ {g('WhatsApp bridge not configured')}.\n{footer()}"
         )
         return
 
     phone = re.sub(r"\D", "", context.args[0])
     user_id = update.effective_user.id
     status = await update.message.reply_text(
-        f"{g('Requesting 8-digit pairing code')}...\n{footer()}"
+        f"⏳ {g('Requesting 8-digit pairing code')}...\n{footer()}"
     )
 
     data = await asyncio.to_thread(
@@ -352,19 +385,19 @@ async def pair_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
     if not data:
         await status.edit_text(
-            f"{g('Could not complete pairing request')}. {g('Check bridge logs or phone format')}.\n{footer()}"
+            f"✖ {g('Could not complete pairing request')}. {g('Check bridge logs or phone format')}.\n{footer()}"
         )
         return
 
     if data.get("already_connected"):
         await status.edit_text(
-            f"{g('Your WhatsApp is already paired and connected')}.\n{footer()}"
+            f"✔ {g('Your WhatsApp is already paired and connected')}.\n{footer()}"
         )
         return
 
     code = data.get("code", "")
     await status.edit_text(
-        f"{g('Your Pairing Code')}: `{code}`\n\n"
+        f"◈ {g('Your Pairing Code')}: `{code}`\n\n"
         f"{g('Open WhatsApp - Linked Devices - Link a Device - Link with phone number instead and enter this code')}.\n"
         f"{footer()}",
         parse_mode="Markdown",
@@ -376,7 +409,7 @@ async def tools_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not query:
         context.user_data["awaiting_group_query"] = True
         await update.message.reply_text(
-            f"{g('Send me a group name, invite link, or JID to search')}.\n{footer()}"
+            f"✦ {g('Send me a group name, invite link, or JID to search')}.\n{footer()}"
         )
         return
 
@@ -387,8 +420,8 @@ async def wanum_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     raw_input = " ".join(context.args).strip()
     if not raw_input:
         await update.message.reply_text(
-            f"{g('Usage')}: /wanum <lid|username|phone>\n"
-            f"{g('Examples')}:\n"
+            f"◈ {g('Usage')}: /wanum <lid|username|phone>\n"
+            f"◈ {g('Examples')}:\n"
             f"• {g('LID')}: `99802842968293` {g('or')} `99802842968293@lid`\n"
             f"• {g('User')}: `johndoe` {g('or')} `@johndoe`\n"
             f"• {g('Phone')}: `2347012345678`\n"
@@ -399,12 +432,12 @@ async def wanum_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     if not WHATSAPP_BRIDGE_URL:
         await update.message.reply_text(
-            f"{g('WhatsApp bridge not configured')}.\n{footer()}"
+            f"⚠ {g('WhatsApp bridge not configured')}.\n{footer()}"
         )
         return
 
     status = await update.message.reply_text(
-        f"{g('Checking WhatsApp lookup')}...\n{footer()}"
+        f"⏳ {g('Checking WhatsApp lookup')}...\n{footer()}"
     )
 
     data = await asyncio.to_thread(
@@ -414,7 +447,7 @@ async def wanum_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
     if not data:
         await status.edit_text(
-            f"{g('Could not check lookup')}. {g('Ensure WhatsApp is connected')}.\n{footer()}"
+            f"✖ {g('Could not check lookup')}. {g('Ensure WhatsApp is connected')}.\n{footer()}"
         )
         return
 
@@ -422,7 +455,7 @@ async def wanum_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         clean_id = re.sub(r"@lid$", "", raw_input, flags=re.IGNORECASE).strip()
         if data.get("kind") == "lid":
             await status.edit_text(
-                f"{g('LID')} `{clean_id}` {g('is not in the map yet')}.\n\n"
+                f"✖ {g('LID')} `{clean_id}` {g('is not in the map yet')}.\n\n"
                 f"{g('The bot learns LIDs automatically when it sees messages or group members — try again after more activity, or check the LID is correct')}.\n"
                 f"{footer()}",
                 parse_mode="Markdown",
@@ -430,7 +463,7 @@ async def wanum_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             return
 
         await status.edit_text(
-            f"{g('User')} `{raw_input}` {g('is not in the map yet')}.\n"
+            f"✖ {g('User')} `{raw_input}` {g('is not in the map yet')}.\n"
             f"{g('The bot learns users automatically when it sees messages or contacts')}.\n"
             f"{footer()}",
             parse_mode="Markdown",
@@ -439,20 +472,20 @@ async def wanum_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     if not data.get("exists") and not data.get("found"):
         await status.edit_text(
-            f"{g('Not found on WhatsApp')}: `{raw_input}`\n{footer()}",
+            f"✖ {g('Not found on WhatsApp')}: `{raw_input}`\n{footer()}",
             parse_mode="Markdown",
         )
         return
 
-    lines = [f"{g('WhatsApp Lookup Result')}"]
+    lines = [f"✦ {g('WhatsApp Lookup Result')}"]
     if data.get("phone"):
-        lines.append(f"{g('Phone')}: `{data['phone']}`")
+        lines.append(f"◈ {g('Phone')}: `{data['phone']}`")
     if data.get("lid"):
-        lines.append(f"{g('LID')}: `{data['lid']}`")
+        lines.append(f"◈ {g('LID')}: `{data['lid']}`")
     if data.get("jid"):
-        lines.append(f"{g('JID')}: `{data['jid']}`")
+        lines.append(f"◈ {g('JID')}: `{data['jid']}`")
     if data.get("status"):
-        lines.append(f"{g('About')}: {g(str(data['status']))}")
+        lines.append(f"◈ {g('About')}: {g(str(data['status']))}")
     lines.append(footer())
 
     await status.edit_text("\n".join(lines), parse_mode="Markdown")
@@ -502,12 +535,12 @@ async def img_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     prompt = " ".join(context.args).strip()
     if not prompt:
         await update.message.reply_text(
-            f"{g('Usage')}: /img <anime prompt>\n{footer()}"
+            f"◈ {g('Usage')}: /img <anime prompt>\n{footer()}"
         )
         return
 
     status_msg = await update.message.reply_text(
-        f"{g('Searching Pinterest for anime art')}...\n{footer()}"
+        f"⏳ {g('Searching Pinterest for anime art')}...\n{footer()}"
     )
 
     pin_url = await asyncio.to_thread(fetch_pinterest_anime_image, prompt)
@@ -515,7 +548,7 @@ async def img_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         try:
             await update.message.reply_photo(
                 photo=pin_url,
-                caption=f"{g('Pinterest Anime')}: {g(prompt)}\n{footer()}",
+                caption=f"✦ {g('Pinterest Anime')}: {g(prompt)}\n{footer()}",
             )
             await status_msg.delete()
             return
@@ -529,12 +562,12 @@ async def img_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         await update.message.reply_photo(
             photo=fallback_url,
-            caption=f"{g('Anime Fallback')}: {g(prompt)}\n{footer()}",
+            caption=f"✦ {g('Anime Fallback')}: {g(prompt)}\n{footer()}",
         )
         await status_msg.delete()
     except TelegramError:
         await status_msg.edit_text(
-            f"{g('Could not fetch an anime image right now')}. {g('Try another prompt')}.\n{footer()}"
+            f"✖ {g('Could not fetch an anime image right now')}. {g('Try another prompt')}.\n{footer()}"
         )
 
 
@@ -551,7 +584,7 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     file_size = getattr(media, "file_size", 0) or 0
     if file_size > MAX_VIDEO_BYTES:
         await msg.reply_text(
-            f"{g('File Too Large')} ({format_mb(file_size)})\n"
+            f"✖ {g('File Too Large')} ({format_mb(file_size)})\n"
             f"{g('Max video size is 60 MB')} — {g('trim or compress the clip and try again')}.\n"
             f"{footer()}"
         )
@@ -559,41 +592,5 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     if file_size > BOT_API_DOWNLOAD_LIMIT:
         await msg.reply_text(
-            f"{g('Video Within 60 MB Cap')} ({format_mb(file_size)})\n"
-            f"{g('Standard Telegram Bot API blocks direct file downloads above 20 MB unless a Local Bot API server or MTProto client is used')}.\n"
-            f"{footer()}"
-        )
-        return
-
-    context.user_data["pending_video"] = {
-        "source": "telegram",
-        "file_id": media.file_id,
-        "size": file_size,
-    }
-    await msg.reply_text(
-        f"{g('Video Ready')} ({format_mb(file_size)})\n"
-        f"{g('Choose output quality')}:\n{footer()}",
-        reply_markup=quality_keyboard(),
-    )
-
-
-async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    msg = update.effective_message
-    if not msg or not msg.text:
-        return
-
-    if context.user_data.pop("awaiting_group_query", False):
-        await run_group_lookup(update, context, msg.text.strip())
-        return
-
-    url = extract_video_url(msg.text)
-    if not url:
-        return
-
-    status = await msg.reply_text(
-        f"{g('Checking video link')}...\n{footer()}"
-    )
-    meta = await asyncio.to_thread(probe_video_url, url)
-
-    if not meta:
-        await status.edi
+            f"◈ {g('Video Within 60 MB Cap')} ({format_mb(file_size)})\n"
+            f"{g('Standard Telegram Bot API blocks direct file downloads above 20 MB unless a Loca
