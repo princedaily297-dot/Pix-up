@@ -1,0 +1,14 @@
+{
+  "name": "pixup-wa-bridge",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "bridge.js",
+  "scripts": {
+    "start": "node bridge.js"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^7.2.2",
+    "express": "^4.19.2",
+    "pino": "^9.0.0"
+  }
+}
