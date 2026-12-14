@@ -44,6 +44,7 @@ pending_tag_names: dict[int, dict[str, str]] = {}
 BOT_START_TIME = datetime.now(timezone.utc)
 
 BRAND_CREDIT = "⚡ Powered by Regent tech"
+COMING_SOON_TIERS = {"2k", "4k", "8k"}
 
 RESOLUTIONS = {
     "360": ("360p", 360),
@@ -144,7 +145,7 @@ def main_menu_text(first_name: str) -> str:
         f"        ✦  {g('PIXUP STUDIO')}  ✦\n"
         "╚══════════════════════════════╝\n\n"
         f"{g(f'Welcome, {first_name} — ready to create.')}\n"
-        f"{g('Media Fetcher · 2D Anime AI · Name Tags · 360p–8K Upscale')}\n\n"
+        f"{g('Media Fetcher · 2D Anime AI · Name Tags · 360p–1080p Upscale')}\n\n"
         f"▸ /get <link> — {g('Download video cleanly')}\n"
         f"▸ /audio <link> — {g('Extract high-clarity MP3')}\n"
         f"▸ /enhance — {g('Upscale an uploaded video')}\n"
@@ -217,7 +218,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"📖 {g('PIXUP QUICK GUIDE')}\n\n"
         f"• /get <link> — {g('Download video from supported links')}\n"
         f"• /audio <link> — {g('Extract MP3 audio track')}\n"
-        f"• {g('Upload video + /enhance — Upscale from 360p up to 8K')}\n"
+        f"• {g('Upload video + /enhance — Upscale up to 1080p (2K–8K coming soon)')}\n"
         f"• /img Tanjiro  {g('or')}  generate img of Tanjiro\n"
         f"• /tag Kira  {g('or')}  make tag for Kira\n\n"
         f"{BRAND_CREDIT}"
@@ -517,8 +518,7 @@ async def audio_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def quality_keyboard(user_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton(g("360p"), callback_data=f"enh|360|{user_id}"),
-            InlineKeyboardButton(g("480p"), callback_data=f"enh|480|{user_id}"),
-            InlineKeyboardButton(g("1080p"), callb
+    row1 = [
+        InlineKeyboardButton(g("360p"), callback_data=f"enh|360|{user_id}"),
+        InlineKeyboardButton(g("480p"), callback_data=f"enh|480|{user_id}"),
+        InlineKeyboardButton(g("10
